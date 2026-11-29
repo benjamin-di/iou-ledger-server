@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.1] - 2026-11-29
+
+### Fixed
+
+- Dark-mode contrast in Split Updates email fragments: entry titles, amounts, receipt badges, section headings, and the Open in Split link now inherit the canonical Briefs dark-mode palette instead of hardcoded light-mode colors.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `1.6.0`; no database schema changes.
+
 ## [1.6.0] - 2026-11-29
 
 ### Changed

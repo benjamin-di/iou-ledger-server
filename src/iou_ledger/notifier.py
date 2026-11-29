@@ -445,23 +445,24 @@ def _render_email(
             if it.attachment_count > 0:
                 noun = "receipt" if it.attachment_count == 1 else "receipts"
                 att_html = (
-                    f' <span style="font-size:11px;color:#475569;background:#f1f5f9;'
+                    f' <span class="pill" style="display:inline-block;font-size:11px;font-weight:600;'
+                    f"color:#24292f;background:#f1f3f6;border:1px solid #d8dee4;"
                     f'padding:1px 6px;border-radius:4px;">{it.attachment_count} {noun} attached</span>'
                 )
                 att_md = f" ({it.attachment_count} {noun} attached)"
             delta_cell = (
-                f'<div style="font-size:12px;color:#334155;">{html.escape(it.delta_text)}</div>'
+                f'<div class="secondary" style="font-size:12px;color:#363c44;">{html.escape(it.delta_text)}</div>'
                 if it.delta_text
                 else ""
             )
             rows_html.append(
                 "<tr>"
-                f'<td style="padding:8px 0;border-bottom:1px solid #e2e8f0;vertical-align:top;">'
-                f'<div style="font-weight:600;color:#0f172a;">{html.escape(it.title)}{att_html}</div>'
-                f'<div style="font-size:12px;color:#64748b;">{html.escape(it.date)} · {html.escape(it.detail)}</div>'
+                f'<td class="rule" style="padding:9px 0;border-bottom:1px solid #dce1e5;vertical-align:top;">'
+                f'<div style="font-weight:600;">{html.escape(it.title)}{att_html}</div>'
+                f'<div class="muted" style="font-size:12px;color:#62676f;">{html.escape(it.date)} · {html.escape(it.detail)}</div>'
                 "</td>"
-                f'<td style="padding:8px 0 8px 12px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;vertical-align:top;">'
-                f'<div style="font-weight:600;color:#0f172a;">{html.escape(it.amount_text)}</div>'
+                f'<td class="rule" style="padding:9px 0 9px 12px;border-bottom:1px solid #dce1e5;text-align:right;white-space:nowrap;vertical-align:top;">'
+                f'<div style="font-weight:600;">{html.escape(it.amount_text)}</div>'
                 f"{delta_cell}"
                 "</td>"
                 "</tr>"
@@ -471,8 +472,9 @@ def _render_email(
                 f"- **{it.date}** {it.title}{att_md} — {it.detail} ({it.amount_text}{delta_md})"
             )
         sec_html_parts.append(
-            f'<h3 style="margin:18px 0 6px 0;font-size:14px;color:#334155;'
-            f'text-transform:uppercase;letter-spacing:0.04em;">{html.escape(heading)}</h3>'
+            f'<h3 class="rule" style="margin:22px 0 8px 0;font-size:13px;font-weight:700;'
+            f"border-bottom:1px solid #dce1e5;padding-bottom:5px;"
+            f'text-transform:uppercase;letter-spacing:0.07em;">{html.escape(heading)}</h3>'
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
             'style="border-collapse:collapse;">' + "".join(rows_html) + "</table>"
         )
@@ -487,9 +489,8 @@ def _render_email(
         f'<div style="font-size:15px;">{" &nbsp;·&nbsp; ".join(bal_lines_html)}</div>'
         f"{delegate_note_html}"
         "</div>" + "".join(sec_html_parts) + '<div style="margin-top:20px;">'
-        f'<a href="{esc_url}" style="display:inline-block;padding:10px 16px;background:#1a73e8;'
-        'color:#ffffff;text-decoration:none;border-radius:6px;font-size:14px;font-weight:600;">'
-        "Open in Split</a>"
+        f'<a href="{esc_url}" style="color:#1a73e8;text-decoration:none;font-size:14px;font-weight:600;">'
+        "Open in Split ↗</a>"
         "</div>"
     )
     preheader = " · ".join(bal_lines_md) if bal_lines_md else subject
