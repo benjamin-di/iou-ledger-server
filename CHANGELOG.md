@@ -1,0 +1,206 @@
+# Changelog
+
+## [1.6.0] - 2026-11-29
+
+### Changed
+
+- Generalized the historical `0.1.0` changelog entry to remove a private repository reference.
+
+### Added
+
+- Public release mirror configuration (`publish/config.toml`, `publish/check.py`, `.gitattributes`), standalone Docker Compose example (`examples/compose.yml`), `SECURITY.md`, `CONTRIBUTING.md`, and OCI image labels in `Dockerfile` for the public release mirror.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `1.5.1`; no runtime, schema, or `iou-export/1` changes.
+
+## [1.5.1] - 2026-11-29
+
+### Changed
+
+- Split Updates emails now publish `body_html` inner fragments and structured `header` metadata (`kicker`, `summary_line`, `preheader`) to `signal-briefs`'s Fragment-in-Shell contract.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `1.5.0`; no database schema changes.
+
+## [1.5.0] - 2026-11-29
+
+### Added
+
+- Send structured `producer` and `footer` metadata (`Open in Split` link, group update scope) and `<!-- BRIEFS_FOOTER -->` slot when publishing Split Updates to Signal Briefs.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `1.4.1`; no schema changes.
+
+## [1.4.1] - 2026-11-28
+
+### Changed
+
+- Pass `?at=<utc-iso>` when polling Signal Briefs `/internal/external/{slug}/subscribers` and honor server-evaluated `eligible` gating directly (falling back to local pause/weekday checks only when `eligible` is absent).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v1.4.0`; no SQLite schema or `iou-export/1` change.
+
+## [1.4.0] - 2026-11-28
+
+### Added
+
+- Push a pure synthetic `split-updates` sample preview rendered via `_render_email` to Signal Briefs (`PUT /internal/external/{slug}/sample`) on `SplitNotifier` startup (best-effort, non-fatal).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v1.3.1`; no SQLite schema or `iou-export/1` change.
+
+## [1.3.1] - 2026-11-28
+
+### Fixed
+
+- Hide zero-balance (settled) currencies from the Web UI groups overview cards and group detail balance hero, showing the `Settled` badge on `/` and `All settled.` on `/groups/{id}` when all historical currencies are settled while keeping historical currencies in form dropdowns.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v1.3.0`; Web UI template change only, no SQLite schema or `iou-export/1` change.
+
+## [1.3.0] - 2026-11-28
+
+### Added
+
+- Admin-gated Web UI group creation (`GET/POST /groups/new`) with known-people display-name picker, optional generic `IOU_LEDGER_SHARED_PARTY` toggle, collapsed Advanced drawer, and admin Group settings (`POST /groups/{id}/members` and `/delegates`) gated by `IOU_LEDGER_OIDC_ADMIN_GROUP` (fail-closed when unset).
+- Admin-gated `iou_create_group` MCP tool (12 tools, 9,359 / 10,000 B surface budget) gated by explicit fail-closed `IOU_LEDGER_TRUST_ADMIN_HEADER=true` plus singleton `X-Fleet-Admin: true` in gateway mode, or `IOU_LEDGER_ADMIN_PERSONS` in standalone mode.
+- Reserve `group_id == "new"` and add atomic `create_group_with_members` with scoped `display_names` validation.
+
+### Upgrade
+
+- Action required: None when admin env vars are unset (Web UI and MCP admin group creation fail closed by default). To enable in gateway mode, first ensure the gateway strips/overwrites `X-Fleet-Admin`, then set `IOU_LEDGER_OIDC_ADMIN_GROUP` and `IOU_LEDGER_TRUST_ADMIN_HEADER=true` (plus optional `IOU_LEDGER_SHARED_PARTY`).
+- Rollback: Compatible with `v1.2.0`; no SQLite schema migration or `iou-export/1` change.
+
+## [1.2.0] - 2026-11-28
+
+### Added
+
+- Optional, env-gated coalescing external brief publisher (`IOU_LEDGER_BRIEFS_URL` + `IOU_LEDGER_BRIEFS_TOKEN`) that reads `entry_events` out-of-band and publishes per-person shared group updates (`split-updates`) with first-time watermark seeding, self-write suppression, 15-minute quiet debounce (immediate flush for flags, deletions/undos, settlements, and FX conversions), canonical 2-leg FX grouping, delegate party-balance resolution, pause/weekday filtering, and idempotent retries.
+- Additive `notification_watermarks` SQLite table; `iou-export/1` snapshots and MCP write tool semantics remain unchanged.
+
+### Upgrade
+
+- Action required: None when notification env vars are unset. To enable, set `IOU_LEDGER_BRIEFS_URL` and a 32+ character `IOU_LEDGER_BRIEFS_TOKEN`.
+- Rollback: Compatible with `v1.1.0`; `notification_watermarks` is an additive table and `iou-export/1` is unchanged.
+
+## [1.1.0] - 2026-11-28
+
+### Added
+
+- Add `group_delegates` table and `require_access(group_id, actor)` so multiple Pocket ID users can operate a 2-party household counterparty ledger on behalf of one party while keeping per-human audit attribution (`created_by`, `entry_events`, `attachments`) and unchanged `iou-export/1` snapshots.
+- Add `delegate-add` and `delegate-remove` CLI commands with conflict guards preventing dual direct-member/delegate ambiguity.
+- Resolve Web UI and MCP balances, entry deltas, default `paid_by`, settlement/FX conversion perspective, and flag/resolve views from the delegated party (`acting_as`), without changing MCP tool input schemas.
+
+### Upgrade
+
+- Action required: None. Existing groups continue unchanged; use `iou-ledger delegate-add <group> <actor> --as <party>` to grant delegated operator access.
+- Rollback: Compatible with `v1.0.0`; `group_delegates` is an additive table and `iou-export/1` is unchanged.
+
+## [1.0.0] - 2026-11-28
+
+### Added
+
+- Inline entry Challenge / Flag and Resolve workflow (`POST /groups/{id}/entries/{entry_id}/flag`, `/resolve`, `iou_flag_entry`, `iou_resolve_flag`) with optional 1-line reason and resolution note, top flagged banner, and audit events in `entry_events` (excluded from `iou-export/1`).
+- Promoted first-class **Settle** button in the balance hero panel pre-filling the actual debtor → creditor direction and outstanding balance.
+- Atomic 2-leg `settlement` FX balance conversion (`POST /groups/{id}/convert`, `iou_convert_balance`) sharing `fx_pair_id`, rendered as a single unified `FX` row with atomic pair flag/delete/undo, exact `Decimal` math, and optional `fx-rates/1` auto-fill via `IOU_LEDGER_FX_RATES_FILE` (`data-fx-rates`, preserving static CSP hash).
+
+### Removed
+
+- **Breaking:** Retired unused invoice upload UI (`Invoice` button), web routes (`/upload`, `/attachments/{id}`), and `iou_upload_link` MCP tool (0 live attachments; SQLite `attachments` table kept inert).
+
+### Upgrade
+
+- Action required: Update Agentgateway tool allowlist/catalogue to drop `iou_upload_link` and add `iou_flag_entry`, `iou_resolve_flag`, `iou_convert_balance`. Optional: mount read-only `fx-rates/1` JSON and set `IOU_LEDGER_FX_RATES_FILE`.
+- Rollback: Compatible with `v0.2.4`; SQLite schema additions are nullable columns and `iou-export/1` is unchanged.
+
+## [0.2.4] - 2026-11-27
+
+### Fixed
+
+- Moved `Paid by` onto its own full-width row below `Date`, `Amount`, and `Currency` so full Pocket ID display names never truncate.
+- Switched `Custom %` and `Exact` panel visibility to pure CSS `:has()` and embedded the live auto-balancing helper inline with its exact SHA-256 `script-src` CSP hash, removing the `/static/app.js` edge-route dependency.
+- Redirected unauthenticated `GET` pages to `/connections/login` when `BrowserAuth` is active (with `home="/"`) so active Pocket ID SSO sessions silently renew expired 15-minute browser cookies without manual re-login.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v0.2.3` (web UI and auth redirect only; no schema or export changes).
+
+## [0.2.3] - 2026-11-27
+
+### Fixed
+
+- Raise uvicorn HTTP keep-alive timeout to 65 seconds across MCP and Web UI entrypoints so reverse proxies can reuse idle upstream connections across 60-second windows.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v0.2.2`.
+
+## [0.2.2] - 2026-11-27
+
+### Fixed
+
+- Synced `iou_ledger.__version__` with the package version (`0.2.2`) so the release image smoke check and health endpoints report the exact installed version.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v0.2.0` (UI, static helper, and version metadata fix only; no schema or export changes).
+
+## [0.2.1] - 2026-11-27
+
+### Changed
+
+- Replaced the narrow `Split` dropdown and dual `<details>` panel with full-width segmented split pills (`50 / 50`, `100% <member>`, `Custom %`, `Exact`) and a single contextual split panel.
+- Added `/static/app.js` (keeping `signin-window`'s switcher script hash in CSP) to auto-balance percentage and exact split inputs as you type and show live per-member amounts and remaining totals.
+
+### Fixed
+
+- Fixed entry row flex alignment so descriptions, badges, dates, and right-hand amount/action controls stay cleanly aligned without wrapping mid-date or orphaning badges.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `v0.2.0` (UI and static helper only; no schema or export changes).
+
+## [0.2.0] - 2026-11-27
+
+### Changed
+
+- Web UI rebuilt on the shared `signin-window` 0.15.0 page shell: balance summary, grouped entry list, one expense form with settlements and opening balances behind a disclosure, light and dark themes, and phone-width layouts.
+- Signed-in pages show the optional application switcher from `SIGNIN_WINDOW_SUITE`, filtered by the visitor's groups. Signed-out pages never list applications.
+- Pages now send the shared page policy headers (`Content-Security-Policy`, `Referrer-Policy: strict-origin`, `X-Frame-Options: DENY`).
+
+### Added
+
+- Sync and display Pocket ID human-readable names across the Web UI (footer, group cards, group intro, Paid by, Counterparty, split participants, entry rows, and invoice upload page) with a `people` table and `person-set-name` / `member-add --name` CLI commands while keeping `iou-export/1` strictly amounts-only.
+- Add Splitwise-style expense split options in the Web UI: equal split, 100% owed by any member, custom percentages (`%`, exact Decimal largest-remainder rounding), and exact per-member amounts, preserving the Connect suite `PAGE_HEADERS` without custom JavaScript.
+
+### Upgrade
+
+- Action required: None. `SIGNIN_WINDOW_SUITE` is optional; without it pages render with no switcher.
+- Rollback: Compatible. No stored state or export format changed; existing browser sessions remain valid.
+
+## [0.1.0] - 2026-11-27
+
+### Added
+
+- Initial `iou-ledger` release: SQLite WAL append-only shared multi-currency IOU & invoice ledger, 9 R0/R1 FastMCP 4 tools (`X-Fleet-Person` + standalone mode), separate `signin-window[oidc]` `BrowserAuth` mobile web UI with magic-byte-checked PDF/image attachments, and atomic `iou-export/1` amounts-only export for external accounting consumers.
+
+### Upgrade
+
+- Action required: Initial deployment; mount `/data` and configure Pocket ID OIDC + backend bearer.
+- Rollback: Compatible (initial release; no prior installed state).

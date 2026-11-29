@@ -1,0 +1,35 @@
+# iou-ledger Design
+
+## Prior art
+
+Evaluated 2026-11-27 before building `iou-ledger`:
+
+| Project | License | Multi-currency & exact minor units | Audit log & soft-delete | MCP & OIDC / gateway tenancy | Read-only zero-free-text accounting export | Decision |
+|---|---|---|---|---|---|---|
+| **SplitPro** (`oss-apps/split-pro`) | MIT | Multi-currency supported, Prisma/Postgres stack | Hard edits/deletes; no append-only ledger | No MCP server; NextAuth web app | None | Do not adopt: heavy JS/Postgres stack, no MCP boundary, no zero-free-text export contract. |
+| **ihatemoney** (`spiral-project/ihatemoney`) | BSD-3 | Single currency per project | Basic history; no strict event log | No MCP server; project-password auth (no per-person OIDC/gateway identity) | CSV/JSON includes free-text descriptions | Do not adopt: single-currency projects and shared-password auth do not fit multi-user OIDC/MCP tenancy. |
+| **Spliit** (`spliit-app/spliit`) | MIT | Single currency per group | Activity log; no soft-delete undo API | No MCP server; link-based group access (capability URLs) | None | Do not adopt: capability-URL access fails closed multi-user auth requirements. |
+| **Cospend** (`julien-nc/cospend-nc`) | AGPL-3.0 | Multi-currency with conversion | Nextcloud app storage | Tied to Nextcloud; no MCP server | None | Do not adopt: AGPL-3.0 and Nextcloud runtime coupling. |
+| **Splitwise** (commercial) | Proprietary | Multi-currency | Proprietary cloud | Unofficial scrapers/wrappers only; rate-limited & paywalled | None | Do not adopt: proprietary SaaS, paywall limits, no self-hosted exact export. |
+
+**Outcome**: Build `iou-ledger` as a small, self-contained, MIT-licensed Python 3.12+ service with exact integer minor units, SQLite WAL append-only audit log, FastMCP 4 server, separate OIDC web UI, and atomic `iou-export/1` snapshots.
+
+## Recorded deviations from `mcp-server-design.md`
+
+1. **§4 Multi-user tenancy (group-scoped tenancy with `X-Fleet-Person` membership enforcement before tool code)**
+   - `mcp-server-design.md` §4 defaults to personal `/state/<person>/` isolation or single-owner household connection sharing.
+   - `iou-ledger` is a collaborative multi-party ledger where two or more people share a group's balance history and jointly record expenses and settlements.
+   - **Mitigation**: All state is partitioned by `group_id` with an explicit `group_members` roster. The authenticated `person_id` is resolved strictly from the gateway-asserted `X-Fleet-Person` header (requiring a valid backend bearer) or standalone `/users/<user>/mcp` per-user token, and `store.require_member(group_id, person_id)` runs before any tool logic executes. Cross-group access is impossible by construction.
+2. **§7 Side effects (R1 classification for ledger writes with soft-delete/undo and decoupled opt-in notifications)**
+   - `mcp-server-design.md` §7 places irreversible financial actions or actions notifying third parties in R2 (prepare/commit tokens).
+   - `iou-ledger` records internal shared IOU entries only: it never moves money and never touches payment rails. When optional external brief publishing is enabled (`IOU_LEDGER_BRIEFS_URL` + `IOU_LEDGER_BRIEFS_TOKEN`), a decoupled background poller reads `entry_events` out-of-band and publishes coalesced updates only for opted-in subscribers — MCP write tools remain synchronous-mail-free, offline-safe, and **R1**.
+   - **Mitigation**: All write tools (`iou_add_entry`, `iou_delete_entry`, `iou_undo_delete`) are classified as **R1** reversible writes: every write appends an immutable audit event, deletions are soft-deletes reversible via `iou_undo_delete`, entries above `IOU_LEDGER_SOFT_CAP_MINOR` return `requires_review` until retried with `confirmed=true`, entries above `IOU_LEDGER_HARD_CAP_MINOR` fail with `over_cap`, and every write reads back the persisted row before returning.
+
+## Architecture
+
+- **Storage (`store.py`)**: SQLite in WAL mode with `foreign_keys=ON`. Tables: `groups`, `group_members`, `standalone_tokens`, `entries`, `entry_shares`, `entry_events`, `attachments`. SQLite triggers reject `UPDATE` and `DELETE` on `entry_events`.
+- **Exact money math (`models.py`)**: Every entry stores `currency` (3-letter ISO-4217), `minor_units` (e.g., 2 for `EUR`/`USD`/`GBP`/`CHF`/`HKD`, 0 for `JPY`), and positive integer `amount_minor`. Each entry's `entry_shares` sum exactly to `amount_minor`. For any person `p` and entry `e`:
+  `delta(p, e) = (e.amount_minor if e.paid_by == p else 0) - sum(s.share_minor for s in e.shares if s.person_id == p)`.
+- **Export (`export.py`)**: Every mutation atomically writes `<export_dir>/<group_id>/<person_id>.json` (and `<export_dir>/<group_id>/latest.json` when `export_owner_person_id` is configured) conforming strictly to `iou-export/1`. The Pydantic export schema sets `extra="forbid"` and contains zero free-text fields (`description`, `notes`, and attachment filenames are excluded by schema and verified by tests).
+- **MCP server (`mcp_server.py`, `results.py`)**: FastMCP 4 stateless streamable HTTP with `host_origin_protection=True`, closed error envelopes (`mask_error_details=True`), lean input schemas (no root `oneOf`/`anyOf`/`allOf`), and 9 tools (6 R0, 3 R1).
+- **Web UI (`web.py`, `templates.py`)**: Separate Starlette ASGI app on its own port using `signin-window[oidc]` `BrowserAuth`, CSRF tokens on all POST forms, and sandboxed magic-byte-checked attachment uploads.

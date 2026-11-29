@@ -1,0 +1,40 @@
+# Permissions and Tenancy Model
+
+`iou-ledger` is multi-user by default with **group-scoped tenancy**. Every group contains an explicit roster of `person_id` members. No tool or web route trusts a caller-supplied identity argument.
+
+## Authentication Surfaces
+
+| Surface | Port | Mechanism | Anonymous routes |
+|---|---|---|---|
+| MCP Server (`gateway` mode) | `8000` | Constant-time backend bearer (`IOU_LEDGER_BACKEND_TOKENS`, >= 32 chars) + gateway-asserted `X-Fleet-Person` header | `GET /health` only |
+| MCP Server (`standalone` mode) | `8000` | Per-user path `/users/<person_id>/mcp` + SHA-256 hashed per-user bearer token (>= 32 chars) | `GET /health` only |
+| Web UI | `8080` | Standard OIDC PKCE via `signin-window[oidc]` `BrowserAuth` (`__Host-iou-ledger` cookie, `person_id` claim) | `GET /health`, OIDC login/callback |
+
+These surfaces never substitute for each other:
+- An MCP bearer token is never accepted by the Web UI.
+- A Web UI session cookie is never accepted by the MCP server.
+- `X-Fleet-Person` without a valid backend bearer token is always rejected with HTTP 401.
+
+## Group Authorization
+
+1. Every MCP tool resolves `person_id` from the authenticated request context (failing closed if absent).
+2. Every group-scoped MCP tool and web route calls `store.require_member(group_id, person_id)` before reading or mutating any group data.
+3. Non-members receive `forbidden` (MCP) or HTTP 403 (Web UI); unknown groups receive `not_found` / HTTP 404.
+4. `iou_list_groups` and `GET /` return only groups where the authenticated `person_id` is a member.
+5. Group creation and membership management are available via operator CLI (`group-create`, `member-add`, `delegate-add`), admin-gated Web UI routes (`GET/POST /groups/new`, `POST /groups/{id}/members`, `POST /groups/{id}/delegates` gated by `IOU_LEDGER_OIDC_ADMIN_GROUP`, fail-closed when unset), and the admin-gated MCP tool `iou_create_group` (in `gateway` mode, requires explicit `IOU_LEDGER_TRUST_ADMIN_HEADER=true` plus gateway-asserted singleton `X-Fleet-Admin: true`; in `standalone` mode, requires membership in `IOU_LEDGER_ADMIN_PERSONS`).
+
+## Side-Effect Policy
+
+- **R0 (read)**: `iou_status`, `iou_list_groups`, `iou_get_balances`, `iou_list_entries`, `iou_get_entry`.
+- **R1 (reversible write / admin write)**: `iou_add_entry`, `iou_delete_entry`, `iou_undo_delete`, `iou_flag_entry`, `iou_resolve_flag`, `iou_convert_balance`, `iou_create_group` (admin-only).
+  - Entries are never hard-deleted; `iou_delete_entry` sets `deleted=true` and `iou_undo_delete` restores `deleted=false` (applying atomically to paired FX conversion legs).
+  - Every write appends an immutable row to `entry_events`.
+  - Entries and FX conversions exceeding `IOU_LEDGER_SOFT_CAP_MINOR` return `requires_review` until repeated with `confirmed=true`.
+  - Entries and FX conversions exceeding `IOU_LEDGER_HARD_CAP_MINOR` are refused with `over_cap`.
+  - Flagging and resolving flags never alter balances or `iou-export/1`.
+  - No tool sends emails, push notifications, or external payments.
+
+## Attachments (Retired)
+
+- Web upload/download routes and the `iou_upload_link` MCP tool have been retired.
+- The existing `attachments` SQLite table is retained inertly with no destructive migration.

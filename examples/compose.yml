@@ -1,0 +1,28 @@
+services:
+  iou-ledger:
+    image: ghcr.io/benjamin-di/iou-ledger-server:latest
+    restart: unless-stopped
+    read_only: true
+    user: "1000:1000"
+    tmpfs:
+      - /tmp:uid=1000,gid=1000
+    volumes:
+      - iou-data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8080:8080"
+    environment:
+      IOU_LEDGER_DATA_DIR: /data
+      IOU_LEDGER_EXPORT_DIR: /data/exports
+      IOU_LEDGER_MCP_HOST: 0.0.0.0
+      IOU_LEDGER_WEB_HOST: 0.0.0.0
+      # Standalone per-user MCP mode (/users/<person_id>/mcp):
+      IOU_LEDGER_AUTH_MODE: standalone
+      # Optional: Web UI OIDC (PKCE) via signin-window[oidc]
+      # IOU_LEDGER_PUBLIC_URL: https://iou.example.com
+      # IOU_LEDGER_OIDC_ISSUER: https://id.example.com
+      # IOU_LEDGER_OIDC_CLIENT_ID: iou-ledger
+      # IOU_LEDGER_OIDC_REQUIRED_GROUP: iou-users
+
+volumes:
+  iou-data:

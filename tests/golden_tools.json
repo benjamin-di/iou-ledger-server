@@ -1,0 +1,479 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Return server version, caller identity, group count, and database integrity.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "iou_status",
+    "title": "Ledger status"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List IOU groups the authenticated caller belongs to with per-currency balance summaries.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "iou_list_groups",
+    "title": "List IOU groups"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Return native per-currency net balances for the caller and members in a group.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "group_id": {
+          "description": "Group slug (e.g. 'demo-group').",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_get_balances",
+    "title": "Get group balances"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List paginated ledger entries in a group.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "description": "Optional 3-letter ISO-4217 currency filter.",
+          "type": "string"
+        },
+        "cursor": {
+          "description": "Opaque pagination cursor from a previous call.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "include_deleted": {
+          "default": false,
+          "description": "Include soft-deleted entries.",
+          "type": "boolean"
+        },
+        "kind": {
+          "description": "Optional entry kind filter: opening, expense, or settlement.",
+          "enum": [
+            "opening",
+            "expense",
+            "settlement"
+          ],
+          "type": "string"
+        },
+        "limit": {
+          "default": 25,
+          "description": "Maximum entries per page (1-100).",
+          "type": "integer"
+        },
+        "response_format": {
+          "default": "concise",
+          "description": "Output verbosity: 'concise' (default) or 'detailed'.",
+          "enum": [
+            "concise",
+            "detailed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_list_entries",
+    "title": "List group entries"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Return full details, shares, attachments, and audit events for one entry.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "description": "Entry ID (e.g. 'ent_...').",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_get_entry",
+    "title": "Get entry details"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Add an opening, expense, or settlement entry in exact integer minor units with soft-cap review.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "amount_minor": {
+          "description": "Positive integer total amount in currency minor units (e.g. cents).",
+          "type": "integer"
+        },
+        "confirmed": {
+          "default": false,
+          "description": "Set true only after user confirms a soft-cap requires_review preview.",
+          "type": "boolean"
+        },
+        "counterparty": {
+          "description": "Optional recipient person_id for a settlement or opening entry when shares are omitted.",
+          "type": "string"
+        },
+        "currency": {
+          "description": "3-letter ISO-4217 currency code (e.g. EUR, USD, JPY).",
+          "type": "string"
+        },
+        "date": {
+          "description": "Entry date in YYYY-MM-DD format.",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "description": "Short human description (excluded from iou-export/1).",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "kind": {
+          "default": "expense",
+          "description": "Entry kind: 'expense', 'opening', or 'settlement'.",
+          "enum": [
+            "opening",
+            "expense",
+            "settlement"
+          ],
+          "type": "string"
+        },
+        "notes": {
+          "default": "",
+          "description": "Optional notes (excluded from iou-export/1).",
+          "type": "string"
+        },
+        "paid_by": {
+          "description": "Group member person_id who paid; defaults to caller.",
+          "type": "string"
+        },
+        "shares": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Optional map of person_id to non-negative integer share_minor summing to amount_minor.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "group_id",
+        "date",
+        "currency",
+        "amount_minor"
+      ],
+      "type": "object"
+    },
+    "name": "iou_add_entry",
+    "title": "Add ledger entry"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Soft-delete an entry (reversible with iou_undo_delete) and read back updated state.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "description": "Entry ID to soft-delete.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "description": "Optional audit reason for deleting the entry.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_delete_entry",
+    "title": "Soft-delete entry"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Restore a soft-deleted entry and read back updated state.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "description": "Soft-deleted entry ID to restore.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_undo_delete",
+    "title": "Undo entry deletion"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Flag an active entry for review without altering balances.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "description": "Entry ID to flag.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "description": "Optional question or reason (max 280 chars).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_flag_entry",
+    "title": "Flag entry"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Resolve an open flag on an entry with an optional resolution note.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "entry_id": {
+          "description": "Flagged entry ID to resolve.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "resolution": {
+          "default": "",
+          "description": "Optional resolution note (max 280 chars).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_resolve_flag",
+    "title": "Resolve entry flag"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Convert a currency balance via an atomic 2-leg settlement pair with soft-cap review.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmed": {
+          "default": false,
+          "description": "Set true after confirming a soft-cap preview.",
+          "type": "boolean"
+        },
+        "counterparty": {
+          "description": "Optional creditor person_id.",
+          "type": "string"
+        },
+        "date": {
+          "description": "Conversion date (YYYY-MM-DD).",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "description": "Optional description (excluded from iou-export/1).",
+          "type": "string"
+        },
+        "from_amount_minor": {
+          "description": "Positive integer source amount in minor units.",
+          "type": "integer"
+        },
+        "from_currency": {
+          "description": "Source ISO-4217 currency.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "rate": {
+          "description": "Positive decimal rate: 1 from_currency in to_currency.",
+          "type": "string"
+        },
+        "to_amount_minor": {
+          "description": "Optional explicit target amount in minor units.",
+          "type": "integer"
+        },
+        "to_currency": {
+          "description": "Target ISO-4217 currency.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "date",
+        "from_currency",
+        "from_amount_minor",
+        "to_currency",
+        "rate"
+      ],
+      "type": "object"
+    },
+    "name": "iou_convert_balance",
+    "title": "Convert currency balance"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Admin-only: create a shared group with 2+ members and optional delegates.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delegates": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional {actor_person_id: party_person_id}.",
+          "type": "object"
+        },
+        "display_names": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional {person_id: display_name}.",
+          "type": "object"
+        },
+        "export_owner_person_id": {
+          "description": "Optional export owner member person_id.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Lowercase slug [a-z0-9-]+.",
+          "type": "string"
+        },
+        "members": {
+          "description": "2+ member person_ids.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Group display name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "name",
+        "members"
+      ],
+      "type": "object"
+    },
+    "name": "iou_create_group",
+    "title": "Create shared group"
+  }
+]

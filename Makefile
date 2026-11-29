@@ -1,0 +1,22 @@
+.PHONY: bootstrap check test ci-check
+
+JUNIT_XML ?=
+
+bootstrap:
+	uv sync --locked
+
+check:
+	uv lock --check
+	uv run --locked ruff check src tests
+	uv run --locked ruff format --check src tests
+	uv run --locked mypy src
+	uv run --locked pytest -m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	git diff --check
+
+test:
+	uv run --locked pytest -m 'not live' -q
+
+ci-check: bootstrap
+	mkdir -p reports/junit
+	$(MAKE) check JUNIT_XML=reports/junit/check.xml
+	test -s reports/junit/check.xml

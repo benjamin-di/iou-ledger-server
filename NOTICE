@@ -1,0 +1,5 @@
+iou-ledger
+Copyright (c) 2026 iou-ledger contributors
+
+This software is licensed under the MIT License (see LICENSE).
+Third-party dependencies are declared in pyproject.toml and locked in uv.lock.
