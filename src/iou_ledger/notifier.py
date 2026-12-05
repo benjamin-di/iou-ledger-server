@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import __version__
+from .build_identity import BUILD
 from .models import EntryEventRecord, EntryRecord, GroupRecord, format_money, validate_person_id
 from .results import LedgerError
 from .settings import Settings
@@ -390,14 +390,13 @@ def _render_email(
 ) -> tuple[str, str, str, dict[str, Any]]:
     subject = _render_subject(group, items, names)
     group_url = f"{public_url.rstrip('/')}/groups/{group.id}"
-    esc_url = html.escape(group_url, quote=True)
 
     bal_lines_html: list[str] = []
     bal_lines_md: list[str] = []
     nonzero = [(cur, amt) for cur, amt in sorted(balances.items()) if amt != 0]
     if not nonzero:
         bal_lines_html.append(
-            '<span style="color:#15803d;font-weight:600;">All settled (0 balance)</span>'
+            '<span class="bull-lbl" style="color:#15803d;font-weight:600;">All settled (0 balance)</span>'
         )
         bal_lines_md.append("- All settled (0 balance)")
     else:
@@ -406,11 +405,13 @@ def _render_email(
             if amt > 0:
                 text = f"You are owed {formatted}"
                 color = "#15803d"
+                cls = "bull-lbl"
             else:
                 text = f"You owe {formatted}"
                 color = "#b91c1c"
+                cls = "bear-lbl"
             bal_lines_html.append(
-                f'<span style="color:{color};font-weight:600;">{html.escape(text)}</span>'
+                f'<span class="{cls}" style="color:{color};font-weight:600;">{html.escape(text)}</span>'
             )
             bal_lines_md.append(f"- {text}")
 
@@ -419,7 +420,7 @@ def _render_email(
     if acting_party != recipient_person_id:
         party_label = _display_name(acting_party, names)
         delegate_note_html = (
-            f'<div style="font-size:12px;color:#64748b;margin-top:4px;">'
+            f'<div class="muted" style="font-size:12px;color:#64748b;margin-top:4px;">'
             f"Balances shown for {html.escape(party_label)} (delegate view)</div>"
         )
         delegate_note_md = f"\n_Balances shown for {party_label} (delegate view)_\n"
@@ -488,10 +489,7 @@ def _render_email(
         "Current Net Balance</div>"
         f'<div style="font-size:15px;">{" &nbsp;·&nbsp; ".join(bal_lines_html)}</div>'
         f"{delegate_note_html}"
-        "</div>" + "".join(sec_html_parts) + '<div style="margin-top:20px;">'
-        f'<a href="{esc_url}" style="color:#1a73e8;text-decoration:none;font-size:14px;font-weight:600;">'
-        "Open in Split ↗</a>"
-        "</div>"
+        "</div>" + "".join(sec_html_parts)
     )
     preheader = " · ".join(bal_lines_md) if bal_lines_md else subject
     n_items = len(items)
@@ -637,9 +635,9 @@ class SplitNotifier:
             "n_new": n_count,
             "deliver": True,
             "producer": {
-                "service": "iou-ledger",
-                "version": __version__,
-                "source_revision": "unknown",
+                "service": BUILD.service,
+                "version": BUILD.version,
+                "source_revision": BUILD.source_revision,
             },
             "footer": {
                 "scope_summary": scope,

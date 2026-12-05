@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 from collections.abc import Sequence
 
@@ -18,6 +19,9 @@ from .settings import Settings
 from .store import LedgerStore
 from .web import create_web_app
 
+logger = logging.getLogger("iou_ledger.cli")
+_EXPORT_ROLLOVER_INTERVAL_SECONDS = 3600.0
+
 
 def _open_store(settings: Settings) -> LedgerStore:
     return LedgerStore(
@@ -26,6 +30,25 @@ def _open_store(settings: Settings) -> LedgerStore:
         settings.attachments_dir,
         cursor_secret=settings.cursor_secret,
     )
+
+
+async def _export_rollover_loop(
+    store: LedgerStore,
+    stop_event: asyncio.Event,
+    *,
+    interval_seconds: float = _EXPORT_ROLLOVER_INTERVAL_SECONDS,
+) -> None:
+    while not stop_event.is_set():
+        try:
+            refreshed = await asyncio.to_thread(store.refresh_stale_month_exports)
+            if refreshed:
+                logger.info("refreshed month-rollover exports for groups: %s", ", ".join(refreshed))
+        except Exception:
+            logger.exception("month-rollover export check failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+        except TimeoutError:
+            continue
 
 
 async def _run_both_servers(
@@ -49,21 +72,25 @@ async def _run_both_servers(
             web_app, host=web_host, port=web_port, log_level="info", timeout_keep_alive=65
         )
     )
-    if not settings.notifications_enabled:
-        await asyncio.gather(mcp_server.serve(), web_server.serve())
-        return
 
     stop_event = asyncio.Event()
-    notifier_task = asyncio.create_task(SplitNotifier(settings, store).serve_forever(stop_event))
+    bg_tasks: list[asyncio.Task[None]] = [
+        asyncio.create_task(_export_rollover_loop(store, stop_event)),
+    ]
+    if settings.notifications_enabled:
+        bg_tasks.append(
+            asyncio.create_task(SplitNotifier(settings, store).serve_forever(stop_event))
+        )
     try:
         await asyncio.gather(mcp_server.serve(), web_server.serve())
     finally:
         stop_event.set()
-        try:
-            await asyncio.wait_for(notifier_task, timeout=5.0)
-        except TimeoutError:
-            notifier_task.cancel()
-            await asyncio.gather(notifier_task, return_exceptions=True)
+        for task in bg_tasks:
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 def build_parser() -> argparse.ArgumentParser:

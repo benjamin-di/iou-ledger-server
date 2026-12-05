@@ -792,3 +792,49 @@ def test_create_group_with_members_validation_and_rollback(tmp_path: Path) -> No
         )
     assert exc_name.value.code == ErrorCode.INVALID_ARGUMENT
     assert store.get_display_names(["stranger"]) == {}
+
+
+def test_refresh_stale_month_exports_only_rolls_over_on_month_boundary(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    store = _make_store(tmp_path)
+    store.create_group_with_members(
+        "quiet-group",
+        "Quiet Group",
+        ["alice", "bob"],
+        export_owner_person_id="alice",
+    )
+    store.add_entry(
+        "quiet-group",
+        "alice",
+        date="2026-11-15",
+        currency="EUR",
+        amount_minor=10000,
+        kind="expense",
+        paid_by="alice",
+    )
+    nov_time = datetime(2026, 11, 28, 3, 45, 0, tzinfo=timezone.utc)
+    store.export_group("quiet-group", exported_at=nov_time)
+
+    latest_path = store.export_dir / "quiet-group" / "latest.json"
+    before_bytes = latest_path.read_bytes()
+
+    # Same month (Nov 30): must NOT rewrite (avoids volatile daily churn).
+    same_month = datetime(2026, 11, 30, 23, 59, 0, tzinfo=timezone.utc)
+    assert store.refresh_stale_month_exports(now=same_month) == []
+    assert latest_path.read_bytes() == before_bytes
+
+    # Next month (Dec 1): rewrites once so downstream month-end closing advances.
+    next_month = datetime(2026, 12, 1, 0, 5, 0, tzinfo=timezone.utc)
+    assert store.refresh_stale_month_exports(now=next_month) == ["quiet-group"]
+    payload = json.loads(latest_path.read_text(encoding="utf-8"))
+    assert payload["exported_at"] == "2026-12-01T00:05:00Z"
+
+    # Second check in the same new month: no-op.
+    later_dec = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+    assert store.refresh_stale_month_exports(now=later_dec) == []
+
+    # Missing latest.json: recreated.
+    latest_path.unlink()
+    assert store.refresh_stale_month_exports(now=later_dec) == ["quiet-group"]
+    assert latest_path.is_file()

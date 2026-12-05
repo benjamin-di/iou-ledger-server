@@ -193,7 +193,10 @@ def test_self_writes_suppressed_and_other_writes_coalesce_and_max_wait(tmp_path:
     assert "Water bill" in msg["body_html"]
     assert "Internet bill" in msg["body_html"]
     assert "EUR 60.00" in msg["body_html"]
-    assert "https://split.example.test/groups/demo-group" in msg["body_html"]
+    assert any(
+        link["url"] == "https://split.example.test/groups/demo-group"
+        for link in msg["footer"]["extra_links"]
+    )
     assert store.get_notification_watermark("alice", "demo-group") == 3
 
     # Verify iou-export/1 remains strictly free of user text and notification metadata
@@ -377,11 +380,19 @@ def test_delegate_receives_party_balance_and_non_members_isolated(tmp_path: Path
     assert "Secret other group expense" not in msg["body_html"]
 
 
+def _future_saturday(hour: int = 10) -> datetime:
+    base = datetime.now(timezone.utc) + timedelta(days=7)
+    days_until_sat = (5 - base.weekday()) % 7
+    return (base + timedelta(days=days_until_sat)).replace(
+        hour=hour, minute=0, second=0, microsecond=0
+    )
+
+
 def test_initial_pause_seeds_watermark_and_isolates_subscriber_errors(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     store.add_member("demo-group", "carol", role="member", display_name="Carol")
-    saturday = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
-    monday = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    saturday = _future_saturday(10)
+    monday = saturday + timedelta(days=2)
     now = [saturday]
 
     # Alice subscribes on Saturday with weekdays_only=True -> watermark MUST still seed at 0
@@ -516,7 +527,7 @@ def test_publish_sample_renders_synthetic_email_and_fails_open(tmp_path: Path) -
 def test_notifier_passes_at_param_and_honors_server_eligible(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     store.add_member("demo-group", "carol", role="member", display_name="Carol")
-    now_ts = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)  # Saturday
+    now_ts = _future_saturday(12)  # Saturday
     seen_queries: list[str] = []
     published: list[dict[str, Any]] = []
 
@@ -569,3 +580,6 @@ def test_notifier_passes_at_param_and_honors_server_eligible(tmp_path: Path) -> 
     assert stats["published"] == 1
     assert stats["skipped"] == 1
     assert [p["person_sub"] for p in published] == ["sub-carol"]
+    assert published[0]["producer"]["service"] == "iou-ledger"
+    assert "Open in Split" not in published[0]["body_html"]
+    assert any(link["label"] == "Open in Split" for link in published[0]["footer"]["extra_links"])

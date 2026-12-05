@@ -1,5 +1,61 @@
 # Changelog
 
+## [1.6.6] - 2026-12-06
+
+### Fixed
+
+- Fixed time-dependent Saturday timestamps in `SplitNotifier` debounce tests so they remain deterministic regardless of wall-clock date.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `v1.6.5`.
+
+## [1.6.5] - 2026-11-30
+
+### Fixed
+
+- Add an unconditional month-rollover-only background export check (`LedgerStore.refresh_stale_month_exports`) that re-exports a group only when its snapshot is missing or its `exported_at` is from a prior UTC month, ensuring quiet groups automatically roll over at month end without daily volatile export churn.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `1.6.4`; no schema or configuration changes.
+
+## [1.6.4] - 2026-11-30
+
+### Fixed
+
+- Add `.bull-lbl`, `.bear-lbl`, and `.muted` classes to Split email balance and delegate callouts so they meet WCAG AA contrast in dark mode.
+
+### Upgrade
+
+- Action required: none
+- Rollback: compatible with `1.6.3`
+
+## [1.6.3] - 2026-11-30
+
+### Fixed
+
+- Stamp `VCS_REF` into `src/iou_ledger/build_identity.json` during Docker builds and read it in `SplitNotifier` instead of hardcoding `source_revision: "unknown"`.
+- Remove the duplicate inline `Open in Split` link from `body_html` since it is already rendered in `footer.extra_links`.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `1.6.2`; no schema or configuration changes.
+
+## [1.6.2] - 2026-11-29
+
+### Fixed
+
+- Upgrade `signin-window[oidc]` to `>=0.17.1,<0.18` for 12-hour browser sessions, atomic per-state pending OIDC login tracking, and OIDC Back-Channel Logout (`/connections/backchannel-logout`).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 1.6.1.
+
 ## [1.6.1] - 2026-11-29
 
 ### Fixed

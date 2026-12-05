@@ -795,11 +795,65 @@ class LedgerStore:
             ).fetchall()
             return self._hydrate_entries(conn, rows)
 
-    def export_group(self, group_id: str) -> list[Path]:
+    def export_group(self, group_id: str, *, exported_at: datetime | None = None) -> list[Path]:
         with self._write_lock:
             group = self.get_group(group_id)
             entries = self._all_entries_for_export(group.id)
-            return write_group_exports(self.export_dir, group, entries, group.members)
+            return write_group_exports(
+                self.export_dir,
+                group,
+                entries,
+                group.members,
+                exported_at=exported_at,
+            )
+
+    def refresh_stale_month_exports(self, *, now: datetime | None = None) -> list[str]:
+        """Re-export any group whose export is missing or from a prior UTC month.
+
+        Produces no writes when a group's export already falls in the current UTC
+        month, avoiding volatile churn while ensuring quiet groups automatically
+        roll over on the 1st of each month.
+        """
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        else:
+            current = current.astimezone(timezone.utc)
+        current_ym = (current.year, current.month)
+
+        refreshed: list[str] = []
+        for group_id in self.list_all_group_ids():
+            group = self.get_group(group_id)
+            if group.export_owner_person_id:
+                probe_path = self.export_dir / group.id / "latest.json"
+            elif group.members:
+                probe_path = self.export_dir / group.id / f"{sorted(group.members)[0]}.json"
+            else:
+                continue
+
+            needs_refresh = True
+            if probe_path.is_file():
+                try:
+                    raw = json.loads(probe_path.read_text(encoding="utf-8"))
+                    exported_raw = raw.get("exported_at") if isinstance(raw, dict) else None
+                    if isinstance(exported_raw, str):
+                        cleaned = exported_raw.strip()
+                        if cleaned.endswith("Z"):
+                            cleaned = cleaned[:-1] + "+00:00"
+                        exported_dt = datetime.fromisoformat(cleaned)
+                        if exported_dt.tzinfo is None:
+                            exported_dt = exported_dt.replace(tzinfo=timezone.utc)
+                        else:
+                            exported_dt = exported_dt.astimezone(timezone.utc)
+                        if (exported_dt.year, exported_dt.month) >= current_ym:
+                            needs_refresh = False
+                except (OSError, ValueError, TypeError):
+                    needs_refresh = True
+
+            if needs_refresh:
+                self.export_group(group.id, exported_at=current)
+                refreshed.append(group.id)
+        return refreshed
 
     def resolve_shares(
         self,
