@@ -18,7 +18,7 @@ from iou_ledger.attachments import read_attachment_bytes
 from iou_ledger.results import ErrorCode, LedgerError
 from iou_ledger.settings import Settings
 from iou_ledger.store import LedgerStore
-from iou_ledger.web import create_web_app, make_csrf_token
+from iou_ledger.web import _return_page, create_web_app, make_csrf_token
 
 
 class FakeBrowserAuth:
@@ -463,6 +463,8 @@ async def test_real_browser_auth_connections_routes_do_not_404(tmp_path: Path) -
             claim_names=("person_id",),
         ),
         transport=httpx2.MockTransport(_mock_idp),
+        home="/",
+        return_path=_return_page,
     )
     app = create_web_app(settings, store, auth=auth)
 
@@ -473,16 +475,19 @@ async def test_real_browser_auth_connections_routes_do_not_404(tmp_path: Path) -
         # Unauthenticated index with real BrowserAuth redirects to /connections/login for seamless SSO
         r_index = await client.get("/")
         assert r_index.status_code == 303
-        assert r_index.headers["location"] == "/connections/login"
+        assert r_index.headers["location"] == "/connections/login?automatic=1"
 
         r_group_unauth = await client.get("/groups/demo-group")
         assert r_group_unauth.status_code == 303
-        assert r_group_unauth.headers["location"] == "/connections/login"
+        assert (
+            r_group_unauth.headers["location"]
+            == "/connections/login?automatic=1&next=/groups/demo-group"
+        )
 
         # /connections/ redirects unauthenticated users to /connections/login (not 404)
         r_conn_unauth = await client.get("/connections/")
         assert r_conn_unauth.status_code == 303
-        assert r_conn_unauth.headers["location"] == "/connections/login"
+        assert r_conn_unauth.headers["location"] == "/connections/login?automatic=1"
 
         # /connections/login redirects to IdP authorize endpoint (not 404)
         r_login = await client.get("/connections/login")

@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.7] - 2026-12-12
+
+### Fixed
+
+- Open the application directly through ordinary single sign-on and keep it signed out after local logout until the user starts sign-in again.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 1.6.6. Restore the preceding application and its locked dependencies together.
+
 ## [1.6.6] - 2026-12-06
 
 ### Fixed

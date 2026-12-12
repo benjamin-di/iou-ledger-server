@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -82,6 +83,10 @@ def verify_csrf_token(secret: str, person_id: str, subject: str, token: str) -> 
     return hmac.compare_digest(expected, token)
 
 
+def _return_page(path: str) -> bool:
+    return re.fullmatch(r"/groups/[a-z0-9]+(?:-[a-z0-9]+)*", path) is not None
+
+
 def create_web_app(
     settings: Settings,
     store: LedgerStore,
@@ -103,11 +108,14 @@ def create_web_app(
                 claim_names=("person_id",),
             ),
             home="/",
+            return_path=_return_page,
         )
 
-    def _unauthenticated_page() -> Response:
+    def _unauthenticated_page(request: Request) -> Response:
         if auth is not None and hasattr(auth, "routes"):
-            return RedirectResponse("/connections/login", status_code=303)
+            if auth.identity(request) is not None:
+                return auth.refused(request)
+            return auth.entry(request, next=request.url.path)
         return _html_response(render_signed_out(), status_code=401)
 
     known_names: dict[str, str] = {}
@@ -167,13 +175,13 @@ def create_web_app(
     async def connections_home(request: Request) -> Response:
         user = await _resolve_user(request)
         if user is None:
-            return RedirectResponse("/connections/login", status_code=303)
+            return _unauthenticated_page(request)
         return RedirectResponse("/", status_code=303)
 
     async def index(request: Request) -> Response:
         user = await _resolve_user(request)
         if user is None:
-            return _unauthenticated_page()
+            return _unauthenticated_page(request)
         person_id, _, is_admin = user
         groups = await asyncio.to_thread(store.list_groups_for_person, person_id)
         pairs = []
@@ -188,7 +196,7 @@ def create_web_app(
     async def new_group_get(request: Request) -> Response:
         user = await _resolve_user(request)
         if user is None:
-            return _unauthenticated_page()
+            return _unauthenticated_page(request)
         person_id, subject, is_admin = user
         names = await asyncio.to_thread(store.get_display_names, [person_id])
         if not is_admin:
@@ -332,7 +340,7 @@ def create_web_app(
     async def group_detail(request: Request) -> Response:
         user = await _resolve_user(request)
         if user is None:
-            return _unauthenticated_page()
+            return _unauthenticated_page(request)
         person_id, subject, is_admin = user
         group_id = request.path_params["group_id"]
         notice = _resolve_notice(request)
