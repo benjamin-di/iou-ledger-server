@@ -10,7 +10,7 @@ check:
 	uv run --locked ruff check src tests
 	uv run --locked ruff format --check src tests
 	uv run --locked mypy src
-	uv run --locked pytest -m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	uv run --locked pytest -m 'not live' -q tests $(wildcard publish/test_check.py) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 	git diff --check
 
 test:

@@ -87,6 +87,19 @@ def _return_page(path: str) -> bool:
     return re.fullmatch(r"/groups/[a-z0-9]+(?:-[a-z0-9]+)*", path) is not None
 
 
+def _person_id(identity: dict[str, Any]) -> str | None:
+    claims = identity.get("claims")
+    if not identity.get("sub") or not isinstance(claims, dict):
+        return None
+    raw = claims.get("person_id")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return validate_person_id(raw.strip())
+    except LedgerError:
+        return None
+
+
 def create_web_app(
     settings: Settings,
     store: LedgerStore,
@@ -97,6 +110,14 @@ def create_web_app(
     if auth is None and settings.oidc_issuer:
         if not settings.oidc_required_group.strip():
             raise ValueError("OIDC mode requires a non-empty IOU_LEDGER_OIDC_REQUIRED_GROUP")
+
+        def sync_name(identity: dict[str, Any]) -> None:
+            # Session names may predate a profile correction. Only sync fresh claims.
+            person_id = _person_id(identity)
+            name = identity.get("name")
+            if person_id and isinstance(name, str):
+                store.upsert_person(person_id, name)
+
         auth = BrowserAuth(
             OIDCConfig(
                 issuer=settings.oidc_issuer,
@@ -109,6 +130,7 @@ def create_web_app(
             ),
             home="/",
             return_path=_return_page,
+            on_sign_in=sync_name,
         )
 
     def _unauthenticated_page(request: Request) -> Response:
@@ -118,8 +140,6 @@ def create_web_app(
             return auth.entry(request, next=request.url.path)
         return _html_response(render_signed_out(), status_code=401)
 
-    known_names: dict[str, str] = {}
-
     async def _resolve_user(request: Request) -> tuple[str, str, bool] | None:
         # Every page handler resolves the visitor first, so the top bar never outlives a request.
         CURRENT_SUITE.set(None)
@@ -128,29 +148,15 @@ def create_web_app(
         who = auth.identity(request)
         if not who:
             return None
-        subject = str(who.get("sub") or "")
-        claims = who.get("claims") or {}
-        raw_person = str(claims.get("person_id") or "").strip()
-        if not subject or not raw_person:
+        person_id = _person_id(who)
+        if not person_id:
             return None
-        try:
-            person_id = validate_person_id(raw_person)
-        except LedgerError:
-            return None
+        subject = str(who["sub"])
         raw_groups = who.get("groups")
         groups_list = raw_groups if isinstance(raw_groups, list) else []
         is_admin = bool(settings.oidc_admin_group and settings.oidc_admin_group in groups_list)
         if hasattr(auth, "suite"):
             CURRENT_SUITE.set(auth.suite(request))
-        raw_name = " ".join(str(who.get("name") or "").strip().split())[:100]
-        if (
-            raw_name
-            and raw_name.lower() != "your account"
-            and known_names.get(person_id) != raw_name
-        ):
-            stored = await asyncio.to_thread(store.upsert_person, person_id, raw_name)
-            if stored:
-                known_names[person_id] = stored
         return (person_id, subject, is_admin)
 
     async def static_app_js(request: Request) -> Response:

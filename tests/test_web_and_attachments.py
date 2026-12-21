@@ -18,7 +18,9 @@ from iou_ledger.attachments import read_attachment_bytes
 from iou_ledger.results import ErrorCode, LedgerError
 from iou_ledger.settings import Settings
 from iou_ledger.store import LedgerStore
-from iou_ledger.web import _return_page, create_web_app, make_csrf_token
+from iou_ledger.web import create_web_app, make_csrf_token
+
+SYNTHETIC_PERSON_ID = "dddddddd-0000-4000-8000-000000000001"
 
 
 class FakeBrowserAuth:
@@ -422,7 +424,9 @@ def test_oidc_mode_requires_non_empty_required_group(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_browser_auth_connections_routes_do_not_404(tmp_path: Path) -> None:
+async def test_real_browser_auth_connections_routes_do_not_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     issuer = "https://idp.example.test"
     public_url = "https://ledger.example.test"
 
@@ -452,22 +456,17 @@ async def test_real_browser_auth_connections_routes_do_not_404(tmp_path: Path) -
     store.create_group("demo-group", "Demo Shared", export_owner_person_id="alice")
     store.add_member("demo-group", "alice", role="owner")
 
-    auth = BrowserAuth(
-        OIDCConfig(
-            issuer=issuer,
-            client_id=settings.oidc_client_id,
-            public_url=public_url,
-            state_dir=tmp_path / "browser",
-            required_group=settings.oidc_required_group,
-            cookie_name="__Host-iou-ledger",
-            claim_names=("person_id",),
-        ),
-        transport=httpx2.MockTransport(_mock_idp),
-        home="/",
-        return_path=_return_page,
-    )
-    app = create_web_app(settings, store, auth=auth)
+    # Use the application's actual OIDC configuration with an offline provider.
+    instances: list[BrowserAuth] = []
 
+    def make_auth(config: OIDCConfig, **kwargs: Any) -> BrowserAuth:
+        instance = BrowserAuth(config, transport=httpx2.MockTransport(_mock_idp), **kwargs)
+        instances.append(instance)
+        return instance
+
+    monkeypatch.setattr("iou_ledger.web.BrowserAuth", make_auth)
+    app = create_web_app(settings, store)
+    (auth,) = instances
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url=public_url, follow_redirects=False
@@ -498,6 +497,17 @@ async def test_real_browser_auth_connections_routes_do_not_404(tmp_path: Path) -
         r_cb = await client.get("/connections/callback?state=bad&code=bad")
         assert r_cb.status_code == 403
 
+        # Only a fresh, verified sign-in may update the stored profile.
+        assert auth.on_sign_in is not None
+        profile = {"sub": "sub-alice", "claims": {"person_id": "alice"}}
+        auth.on_sign_in({**profile, "name": " Alice   Example "})
+        assert store.get_display_names() == {"alice": "Alice Example"}
+        auth.on_sign_in({**profile, "name": "Your account"})
+        for claims in ({}, {"person_id": "INVALID"}, {"person_id": 123}):
+            auth.on_sign_in({**profile, "claims": claims, "name": "Invalid"})
+        auth.on_sign_in({**profile, "sub": "", "name": "Invalid"})
+        assert store.get_display_names() == {"alice": "Alice Example"}
+
         # Seed a valid BrowserAuth session cookie and verify /connections/, /, and POST /connections/logout
         sid = secrets.token_urlsafe(32)
         auth.store.save(
@@ -520,6 +530,7 @@ async def test_real_browser_auth_connections_routes_do_not_404(tmp_path: Path) -
         r_home = await client.get("/")
         assert r_home.status_code == 200
         assert 'action="/connections/logout"' in r_home.text
+        assert "Signed in as <strong>Alice Example</strong>" in r_home.text
 
         r_logout = await client.post(
             "/connections/logout",
@@ -581,6 +592,22 @@ async def test_pages_use_suite_shell_and_group_filtered_switcher(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_old_session_cannot_undo_a_name_correction(tmp_path: Path) -> None:
+    _, store, auth, app = _make_web(tmp_path)
+    store.upsert_person("alice", "Alice Corrected")
+    auth.current_user = {"sub": "sub-alice", "name": "Alice Old", "claims": {"person_id": "alice"}}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8080"
+    ) as client:
+        for path in ("/", "/groups/demo-group"):
+            response = await client.get(path)
+            assert response.status_code == 200
+            assert store.get_display_names(["alice"]) == {"alice": "Alice Corrected"}
+            assert "Alice Corrected" in response.text
+            assert "Alice Old" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_web_ui_pocket_id_display_names_and_split_modes(tmp_path: Path) -> None:
     """Display names sync from OIDC and render everywhere; full/percent/exact splits work."""
     settings = Settings(
@@ -589,9 +616,9 @@ async def test_web_ui_pocket_id_display_names_and_split_modes(tmp_path: Path) ->
         csrf_secret="test-csrf-secret-0123456789abcdef",
     )
     store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
-    uuid_member = "d42f9b33-f4b7-4315-801d-d1d80b705e1f"
+    uuid_member = SYNTHETIC_PERSON_ID
     store.create_group("pair-group", "Pair Shared", export_owner_person_id="alice")
-    store.add_member("pair-group", "alice", role="owner")
+    store.add_member("pair-group", "alice", role="owner", display_name="Alice Example")
     store.add_member("pair-group", uuid_member, role="member", display_name="Bob Example")
 
     auth = FakeBrowserAuth()
@@ -599,7 +626,7 @@ async def test_web_ui_pocket_id_display_names_and_split_modes(tmp_path: Path) ->
     transport = httpx.ASGITransport(app=app)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
-        # Sign in as Alice with Pocket ID display name
+        # Render the Pocket ID name stored at sign-in
         auth.current_user = {
             "sub": "sub-alice",
             "name": "Alice Example",
@@ -802,7 +829,7 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
         shared_party_raw="household:Alice & Bob:alice,bob",
     )
     store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
-    store.upsert_person("d42f9b33-f4b7-4315-801d-d1d80b705e1f", "Carol Friend")
+    store.upsert_person(SYNTHETIC_PERSON_ID, "Carol Friend")
     store.upsert_person("bob", "Bob Example")
     auth = FakeBrowserAuth()
     app = create_web_app(settings, store, auth=auth)
@@ -818,15 +845,13 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
             "sub": "sub-carol",
             "name": "Carol Friend",
             "groups": ["iou-users"],
-            "claims": {"person_id": "d42f9b33-f4b7-4315-801d-d1d80b705e1f"},
+            "claims": {"person_id": SYNTHETIC_PERSON_ID},
         }
         r_idx_non = await client.get("/")
         assert r_idx_non.status_code == 200
         assert "/groups/new" not in r_idx_non.text
         assert (await client.get("/groups/new")).status_code == 403
-        carol_csrf = make_csrf_token(
-            settings.csrf_secret, "d42f9b33-f4b7-4315-801d-d1d80b705e1f", "sub-carol"
-        )
+        carol_csrf = make_csrf_token(settings.csrf_secret, SYNTHETIC_PERSON_ID, "sub-carol")
         r_post_non = await client.post(
             "/groups/new",
             data={"csrf_token": carol_csrf, "name": "Nope", "members": "bob"},
@@ -863,7 +888,7 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
                 "csrf_token": csrf,
                 "name": "Reserved",
                 "group_id": "new",
-                "members": "d42f9b33-f4b7-4315-801d-d1d80b705e1f",
+                "members": SYNTHETIC_PERSON_ID,
             },
         )
         assert r_reserved.status_code == 400
@@ -875,7 +900,7 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
                 "csrf_token": csrf,
                 "name": "Ski Trip 2026",
                 "side": "shared",
-                "members": "d42f9b33-f4b7-4315-801d-d1d80b705e1f",
+                "members": SYNTHETIC_PERSON_ID,
                 "export_owner_person_id": "household",
             },
             follow_redirects=False,
@@ -884,7 +909,7 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
         assert r_create.headers["location"] == "/groups/ski-trip-2026?notice=group_created"
 
         grp = store.get_group("ski-trip-2026")
-        assert grp.members == ["d42f9b33-f4b7-4315-801d-d1d80b705e1f", "household"]
+        assert grp.members == [SYNTHETIC_PERSON_ID, "household"]
         assert grp.export_owner_person_id == "household"
         delegates = store.list_delegates("ski-trip-2026")
         assert {(d.actor_person_id, d.party_person_id) for d in delegates} == {
@@ -933,7 +958,7 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
             "sub": "sub-carol",
             "name": "Carol Friend",
             "groups": ["iou-users"],
-            "claims": {"person_id": "d42f9b33-f4b7-4315-801d-d1d80b705e1f"},
+            "claims": {"person_id": SYNTHETIC_PERSON_ID},
         }
         r_det_non = await client.get("/groups/ski-trip-2026")
         assert r_det_non.status_code == 200

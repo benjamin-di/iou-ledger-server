@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.6.9] - 2026-12-22
+
+### Fixed
+
+- Refresh stored display names at sign-in so opening an older session cannot overwrite a corrected name.
+- Use a synthetic member identifier in web tests and check distribution files for unexpected UUIDs.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 1.6.8. Restoring that version also restores display name updates on page views.
+
 ## [1.6.8] - 2026-12-17
 
 ### Fixed
