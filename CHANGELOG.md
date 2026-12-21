@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.10] - 2026-12-22
+
+### Fixed
+
+- Keep a verified sign-in usable when the display name cannot be saved. The next sign-in retries the update.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 1.6.9. That version can refuse sign-in if saving a display name fails.
+
 ## [1.6.9] - 2026-12-22
 
 ### Fixed

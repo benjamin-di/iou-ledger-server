@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import secrets
+import sqlite3
 import time
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import httpx2
 import pytest
+from joserfc import jwt
+from joserfc.jwk import RSAKey
 from signin_window.oidc import BrowserAuth, OIDCConfig
 
 import iou_ledger
@@ -423,10 +427,12 @@ def test_oidc_mode_requires_non_empty_required_group(tmp_path: Path) -> None:
         create_web_app(settings, store)
 
 
-@pytest.mark.asyncio
-async def test_real_browser_auth_connections_routes_do_not_404(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def oidc_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Use real callback verification with a local, ephemeral signing key."""
+    key = RSAKey.generate_key()
+    key.ensure_kid()
+    codes: dict[str, dict[str, Any]] = {}
     issuer = "https://idp.example.test"
     public_url = "https://ledger.example.test"
 
@@ -440,6 +446,15 @@ async def test_real_browser_auth_connections_routes_do_not_404(
                     "token_endpoint": f"{issuer}/token",
                     "jwks_uri": f"{issuer}/jwks",
                 },
+            )
+        if request.url.path == "/jwks":
+            return httpx2.Response(200, json={"keys": [key.as_dict(private=False)]})
+        if request.url.path == "/token":
+            code = parse_qs(request.content.decode())["code"][0]
+            claims = codes.pop(code)
+            token = jwt.encode({"alg": "RS256", "kid": key.kid}, claims, key)
+            return httpx2.Response(
+                200, json={"token_type": "Bearer", "access_token": "example", "id_token": token}
             )
         return httpx2.Response(404)
 
@@ -467,10 +482,40 @@ async def test_real_browser_auth_connections_routes_do_not_404(
     monkeypatch.setattr("iou_ledger.web.BrowserAuth", make_auth)
     app = create_web_app(settings, store)
     (auth,) = instances
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url=public_url, follow_redirects=False
-    ) as client:
+
+    async def sign_in(client: httpx.AsyncClient, name: str, *, allowed: bool = True):
+        start = await client.get("/connections/login")
+        assert start.status_code == 302
+        assert start.headers["location"].startswith(f"{issuer}/authorize")
+        params = parse_qs(urlsplit(start.headers["location"]).query)
+        state = params["state"][0]
+        now = int(time.time())
+        code = secrets.token_urlsafe(24)
+        codes[code] = {
+            "iss": issuer,
+            "aud": settings.oidc_client_id,
+            "sub": "sub-alice",
+            "person_id": "alice",
+            "groups": ["iou-users"] if allowed else [],
+            "name": name,
+            "nonce": params["nonce"][0],
+            "iat": now,
+            "exp": now + 600,
+        }
+        return await client.get("/connections/callback", params={"state": state, "code": code})
+
+    return (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=public_url),
+        store,
+        auth,
+        sign_in,
+    )
+
+
+@pytest.mark.asyncio
+async def test_real_browser_auth_connections_routes_do_not_404(oidc_app) -> None:
+    client, store, auth, sign_in = oidc_app
+    async with client:
         # Unauthenticated index with real BrowserAuth redirects to /connections/login for seamless SSO
         r_index = await client.get("/")
         assert r_index.status_code == 303
@@ -488,11 +533,6 @@ async def test_real_browser_auth_connections_routes_do_not_404(
         assert r_conn_unauth.status_code == 303
         assert r_conn_unauth.headers["location"] == "/connections/login?automatic=1"
 
-        # /connections/login redirects to IdP authorize endpoint (not 404)
-        r_login = await client.get("/connections/login")
-        assert r_login.status_code == 302
-        assert r_login.headers["location"].startswith(f"{issuer}/authorize")
-
         # /connections/callback handles invalid callback with 403 (not 404)
         r_cb = await client.get("/connections/callback?state=bad&code=bad")
         assert r_cb.status_code == 403
@@ -500,28 +540,13 @@ async def test_real_browser_auth_connections_routes_do_not_404(
         # Only a fresh, verified sign-in may update the stored profile.
         assert auth.on_sign_in is not None
         profile = {"sub": "sub-alice", "claims": {"person_id": "alice"}}
-        auth.on_sign_in({**profile, "name": " Alice   Example "})
+        assert (await sign_in(client, " Alice   Example ")).status_code == 303
         assert store.get_display_names() == {"alice": "Alice Example"}
         auth.on_sign_in({**profile, "name": "Your account"})
         for claims in ({}, {"person_id": "INVALID"}, {"person_id": 123}):
             auth.on_sign_in({**profile, "claims": claims, "name": "Invalid"})
         auth.on_sign_in({**profile, "sub": "", "name": "Invalid"})
         assert store.get_display_names() == {"alice": "Alice Example"}
-
-        # Seed a valid BrowserAuth session cookie and verify /connections/, /, and POST /connections/logout
-        sid = secrets.token_urlsafe(32)
-        auth.store.save(
-            sid,
-            {
-                "issuer": issuer,
-                "sub": "sub-alice",
-                "name": "Alice",
-                "groups": ["iou-users"],
-                "claims": {"person_id": "alice"},
-                "expires": time.time() + 600,
-            },
-        )
-        client.cookies.set(auth.cookie, sid)
 
         r_conn_auth = await client.get("/connections/")
         assert r_conn_auth.status_code == 303
@@ -534,10 +559,41 @@ async def test_real_browser_auth_connections_routes_do_not_404(
 
         r_logout = await client.post(
             "/connections/logout",
-            headers={"Origin": public_url},
+            headers={"Origin": str(client.base_url).rstrip("/")},
         )
         assert r_logout.status_code == 200
         assert "signed out" in r_logout.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_profile_write_failure_preserves_verified_sign_in(
+    oidc_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, store, _, sign_in = oidc_app
+    async with client:
+        assert (await sign_in(client, "Alice Original")).status_code == 303
+        with sqlite3.connect(store.db_path) as db:
+            db.execute("""
+                CREATE TRIGGER fail_cache BEFORE INSERT ON people
+                BEGIN SELECT RAISE(ABORT, 'private storage detail'); END
+            """)
+        caplog.clear()
+        result = await sign_in(client, "Alice Changed")
+        assert result.status_code == 303
+        assert (await client.get("/groups/demo-group")).status_code == 200
+        assert store.get_display_names() == {"alice": "Alice Original"}
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert any("display name" in r.message.lower() for r in warnings)
+        assert "alice" not in caplog.text.lower()
+        assert "private storage detail" not in caplog.text
+
+        with sqlite3.connect(store.db_path) as db:
+            db.execute("DROP TRIGGER fail_cache")
+        assert (await sign_in(client, "Alice Changed")).status_code == 303
+        assert store.get_display_names() == {"alice": "Alice Changed"}
+        assert (await sign_in(client, "Alice Denied", allowed=False)).status_code == 403
+        assert (await client.get("/groups/demo-group")).status_code == 303
+        assert store.get_display_names() == {"alice": "Alice Changed"}
 
 
 @pytest.mark.asyncio

@@ -526,7 +526,7 @@ wheels = [
 
 [[package]]
 name = "iou-ledger"
-version = "1.6.9"
+version = "1.6.10"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
@@ -540,6 +540,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "joserfc" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -559,6 +560,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "joserfc", specifier = ">=1.8,<2" },
     { name = "mypy", specifier = ">=1.18,<2" },
     { name = "pytest", specifier = ">=8,<10" },
     { name = "pytest-asyncio", specifier = ">=0.25" },

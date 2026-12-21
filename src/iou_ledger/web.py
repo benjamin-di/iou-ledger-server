@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
 import re
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
@@ -116,7 +118,11 @@ def create_web_app(
             person_id = _person_id(identity)
             name = identity.get("name")
             if person_id and isinstance(name, str):
-                store.upsert_person(person_id, name)
+                try:
+                    store.upsert_person(person_id, name)
+                except sqlite3.Error:
+                    # A callback exception would deny access and revoke the session.
+                    logging.getLogger(__name__).warning("Could not cache display name at sign-in")
 
         auth = BrowserAuth(
             OIDCConfig(
