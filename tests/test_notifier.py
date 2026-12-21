@@ -583,3 +583,143 @@ def test_notifier_passes_at_param_and_honors_server_eligible(tmp_path: Path) -> 
     assert published[0]["producer"]["service"] == "iou-ledger"
     assert "Open in Split" not in published[0]["body_html"]
     assert any(link["label"] == "Open in Split" for link in published[0]["footer"]["extra_links"])
+
+
+def test_skips_zero_delta_entries_in_multi_party_group(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    store.add_member("demo-group", "carol", role="member", display_name="Carol")
+    now = [datetime.now(timezone.utc)]
+    server = _FakeBriefsServer([_sub("alice", "sub-alice"), _sub("carol", "sub-carol")])
+    notifier = SplitNotifier(
+        _make_settings(tmp_path, debounce=900, max_wait=3600),
+        store,
+        transport=httpx.MockTransport(server.handler),
+        now_fn=lambda: now[0],
+    )
+    assert asyncio.run(notifier.run_once())["seeded"] == 2
+
+    # Bob adds an expense split only between Bob and Carol -> Alice has 0 delta.
+    bc_entry = store.add_entry(
+        group_id="demo-group",
+        actor_person_id="bob",
+        date="2026-11-28",
+        currency="EUR",
+        amount_minor=4000,
+        kind="expense",
+        paid_by="bob",
+        shares={"bob": 2000, "carol": 2000},
+        description="Bob and Carol lunch",
+    )
+    # Alice's watermark advances immediately without waiting for debounce; Carol is deferred.
+    stats1 = asyncio.run(notifier.run_once())
+    assert stats1["published"] == 0
+    assert stats1["deferred"] == 1
+    assert store.get_notification_watermark("alice", "demo-group") == 1
+    assert store.get_notification_watermark("carol", "demo-group") == 0
+
+    # Immediate actions (flag, delete) on Bob+Carol-only entry still do not notify Alice.
+    store.flag_entry("demo-group", bc_entry.id, actor_person_id="bob", reason="Check receipt")
+    store.soft_delete_entry("demo-group", bc_entry.id, actor_person_id="bob")
+    stats2 = asyncio.run(notifier.run_once())
+    assert store.get_notification_watermark("alice", "demo-group") == 3
+    assert all(p["person_sub"] != "sub-alice" for p in server.published)
+    assert stats2["published"] == 0  # Bob+Carol create+delete collapsed for Carol too
+
+    # FX conversion solely between Bob and Carol -> skipped for Alice, immediate for Carol.
+    store.convert_balance(
+        group_id="demo-group",
+        actor_person_id="bob",
+        date="2026-11-28",
+        from_currency="EUR",
+        from_amount_minor=1000,
+        to_currency="USD",
+        to_amount_minor=1100,
+        paid_by_from="bob",
+        counterparty="carol",
+    )
+    stats3 = asyncio.run(notifier.run_once())
+    assert stats3["published"] == 1
+    assert [p["person_sub"] for p in server.published] == ["sub-carol"]
+    assert store.get_notification_watermark("alice", "demo-group") == 5
+
+    # Mixed batch: one Bob+Carol entry and one Bob+Alice entry -> Alice sees only Bob+Alice.
+    server.published.clear()
+    store.add_entry(
+        group_id="demo-group",
+        actor_person_id="bob",
+        date="2026-11-28",
+        currency="EUR",
+        amount_minor=2000,
+        kind="expense",
+        paid_by="bob",
+        shares={"bob": 1000, "carol": 1000},
+        description="Carol-only taxi",
+    )
+    store.add_entry(
+        group_id="demo-group",
+        actor_person_id="bob",
+        date="2026-11-28",
+        currency="EUR",
+        amount_minor=6000,
+        kind="expense",
+        paid_by="bob",
+        shares={"alice": 3000, "bob": 3000},
+        description="Alice shared train",
+    )
+    now[0] = now[0] + timedelta(minutes=20)
+    stats4 = asyncio.run(notifier.run_once())
+    assert stats4["published"] == 2
+    by_sub = {p["person_sub"]: p for p in server.published}
+    assert by_sub["sub-alice"]["n_new"] == 1
+    assert "Alice shared train" in by_sub["sub-alice"]["body_html"]
+    assert "Carol-only taxi" not in by_sub["sub-alice"]["body_html"]
+    assert by_sub["sub-carol"]["n_new"] == 1
+    assert "Carol-only taxi" in by_sub["sub-carol"]["body_html"]
+    assert "Alice shared train" not in by_sub["sub-carol"]["body_html"]
+
+
+def test_zero_delta_filter_uses_delegate_acting_party(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path / "iou.db", tmp_path / "exports", tmp_path / "attachments")
+    store.create_group("hh-group", "Household & Friends", export_owner_person_id="household")
+    store.add_member("hh-group", "household", role="owner", display_name="Household")
+    store.add_member("hh-group", "bob", role="member", display_name="Bob")
+    store.add_member("hh-group", "carol", role="member", display_name="Carol")
+    store.add_delegate("hh-group", "alice", "household")
+
+    server = _FakeBriefsServer([_sub("alice", "sub-alice")])
+    notifier = SplitNotifier(
+        _make_settings(tmp_path, debounce=0),
+        store,
+        transport=httpx.MockTransport(server.handler),
+    )
+    assert asyncio.run(notifier.run_once())["seeded"] == 1
+
+    # Bob + Carol only -> does not affect household -> Alice (delegate) is not notified.
+    store.add_entry(
+        group_id="hh-group",
+        actor_person_id="bob",
+        date="2026-11-28",
+        currency="EUR",
+        amount_minor=2000,
+        kind="expense",
+        paid_by="bob",
+        shares={"bob": 1000, "carol": 1000},
+        description="Bob and Carol coffee",
+    )
+    assert asyncio.run(notifier.run_once())["published"] == 0
+    assert server.published == []
+
+    # Bob + Household -> affects household -> Alice (delegate) IS notified.
+    store.add_entry(
+        group_id="hh-group",
+        actor_person_id="bob",
+        date="2026-11-28",
+        currency="EUR",
+        amount_minor=5000,
+        kind="expense",
+        paid_by="bob",
+        shares={"bob": 2500, "household": 2500},
+        description="Shared groceries",
+    )
+    assert asyncio.run(notifier.run_once())["published"] == 1
+    assert "Shared groceries" in server.published[0]["body_html"]

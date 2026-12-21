@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.8] - 2026-12-17
+
+### Fixed
+
+- Filter `SplitNotifier` updates to entries that change the subscriber's (or their delegated party's) balance, skipping zero-delta entries in multi-party groups.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 1.6.7. Restore the preceding application and its locked dependencies together.
+
 ## [1.6.7] - 2026-12-12
 
 ### Fixed

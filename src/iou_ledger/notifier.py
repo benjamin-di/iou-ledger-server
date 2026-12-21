@@ -104,6 +104,20 @@ class _DigestItem:
     delta_minor: int = 0
 
 
+def _affects_party(
+    entry: EntryRecord | None,
+    entries_by_id: dict[str, EntryRecord],
+    acting_party: str,
+) -> bool:
+    """Return True when the entry (or either leg of its FX pair) changes acting_party's balance."""
+    if entry is None:
+        return False
+    if entry.fx_pair_id:
+        legs = [e for e in entries_by_id.values() if e.fx_pair_id == entry.fx_pair_id]
+        return any(leg.delta_for(acting_party) != 0 for leg in legs)
+    return entry.delta_for(acting_party) != 0
+
+
 def _build_digest_items(
     other_events: list[EntryEventRecord],
     entries_by_id: dict[str, EntryRecord],
@@ -742,23 +756,35 @@ class SplitNotifier:
         entry_ids = [e.entry_id for e in other_events]
         entries_by_id = await asyncio.to_thread(self._store.get_entries_by_ids, group.id, entry_ids)
 
-        if not self._should_flush(other_events, entries_by_id, now_utc):
-            stats["deferred"] += 1
-            return
-
         bal_info = await asyncio.to_thread(self._store.get_balances, group.id, person_id)
         acting_party = str(bal_info["acting_as"])
         balances: dict[str, int] = dict(bal_info["balances"])
 
+        relevant_events = [
+            e
+            for e in other_events
+            if _affects_party(entries_by_id.get(e.entry_id), entries_by_id, acting_party)
+        ]
+        if not relevant_events:
+            await asyncio.to_thread(
+                self._store.set_notification_watermark, person_id, group.id, max_seq
+            )
+            return
+
+        if not self._should_flush(relevant_events, entries_by_id, now_utc):
+            stats["deferred"] += 1
+            return
+
         involved_people = {acting_party, person_id}
-        for ev in other_events:
+        for ev in relevant_events:
             involved_people.add(ev.actor_person_id)
-        for entry in entries_by_id.values():
-            involved_people.add(entry.paid_by)
+            entry = entries_by_id.get(ev.entry_id)
+            if entry is not None:
+                involved_people.add(entry.paid_by)
         names = await asyncio.to_thread(self._store.get_display_names, sorted(involved_people))
 
         items = _build_digest_items(
-            other_events,
+            relevant_events,
             entries_by_id,
             acting_party,
             names,
@@ -779,7 +805,7 @@ class SplitNotifier:
             names=names,
             public_url=self._settings.public_url,
         )
-        item_key = _make_item_key(group.id, other_events[0].seq, max_seq)
+        item_key = _make_item_key(group.id, relevant_events[0].seq, max_seq)
         group_url = (
             f"{self._settings.public_url.rstrip('/')}/groups/{group.id}"
             if self._settings.public_url
