@@ -49,7 +49,7 @@ class _FakeBriefsServer:
 
 
 def _make_store(tmp_path: Path) -> LedgerStore:
-    store = LedgerStore(tmp_path / "iou.db", tmp_path / "exports", tmp_path / "attachments")
+    store = LedgerStore(tmp_path / "iou.db", tmp_path / "exports")
     store.create_group("demo-group", "Demo Group", export_owner_person_id="alice")
     store.add_member("demo-group", "alice", role="owner", display_name="Alice")
     store.add_member("demo-group", "bob", role="member", display_name="Bob")
@@ -229,7 +229,7 @@ def test_fx_canonical_leg_order_across_all_actions_and_churn_collapse(tmp_path: 
         shares={"alice": 2500, "bob": 2500},
         description="Typo entry",
     )
-    store.soft_delete_entry("demo-group", typo.id, actor_person_id="alice")
+    store.soft_delete_entry("demo-group", typo.id, actor_person_id="alice", reason="typo")
     # Advance past debounce so it would flush if not collapsed
     now[0] = now[0] + timedelta(minutes=20)
     stats_churn = asyncio.run(notifier.run_once())
@@ -265,7 +265,7 @@ def test_fx_canonical_leg_order_across_all_actions_and_churn_collapse(tmp_path: 
     assert server.published[-1]["n_new"] == 1
     assert "FX flag resolved by Bob: Verified rate" in server.published[-1]["body_html"]
 
-    store.soft_delete_entry("demo-group", leg1.id, actor_person_id="bob")
+    store.soft_delete_entry("demo-group", leg1.id, actor_person_id="bob", reason="wrong rate")
     assert asyncio.run(notifier.run_once())["published"] == 1
     assert server.published[-1]["n_new"] == 1
     assert "EUR 50.00 -&gt; USD 55.00" in server.published[-1]["body_html"]
@@ -308,9 +308,9 @@ def test_crlf_subject_sanitization_xss_and_delete_undo_delete_final_state(tmp_pa
     assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in msg["body_html"]
 
     # delete -> undo_delete -> delete in one batch emits only final Deleted state
-    store.soft_delete_entry("demo-group", exp.id, actor_person_id="bob")
+    store.soft_delete_entry("demo-group", exp.id, actor_person_id="bob", reason="not ours")
     store.undo_delete_entry("demo-group", exp.id, actor_person_id="bob")
-    store.soft_delete_entry("demo-group", exp.id, actor_person_id="bob")
+    store.soft_delete_entry("demo-group", exp.id, actor_person_id="bob", reason="not ours")
     assert asyncio.run(notifier.run_once())["published"] == 1
     del_msg = server.published[-1]
     assert del_msg["n_new"] == 1
@@ -490,7 +490,7 @@ def test_publish_sample_renders_synthetic_email_and_fails_open(tmp_path: Path) -
             return httpx.Response(200, json={"ok": True, "slug": "split-updates"})
         return httpx.Response(200, json={"subscribers": []})
 
-    store = LedgerStore(tmp_path / "ledger.db", tmp_path / "export", tmp_path / "att")
+    store = LedgerStore(tmp_path / "ledger.db", tmp_path / "export")
     settings = Settings(
         data_dir=tmp_path,
         public_url="https://split.example.test",
@@ -619,7 +619,7 @@ def test_skips_zero_delta_entries_in_multi_party_group(tmp_path: Path) -> None:
 
     # Immediate actions (flag, delete) on Bob+Carol-only entry still do not notify Alice.
     store.flag_entry("demo-group", bc_entry.id, actor_person_id="bob", reason="Check receipt")
-    store.soft_delete_entry("demo-group", bc_entry.id, actor_person_id="bob")
+    store.soft_delete_entry("demo-group", bc_entry.id, actor_person_id="bob", reason="x")
     stats2 = asyncio.run(notifier.run_once())
     assert store.get_notification_watermark("alice", "demo-group") == 3
     assert all(p["person_sub"] != "sub-alice" for p in server.published)
@@ -679,7 +679,7 @@ def test_skips_zero_delta_entries_in_multi_party_group(tmp_path: Path) -> None:
 
 
 def test_zero_delta_filter_uses_delegate_acting_party(tmp_path: Path) -> None:
-    store = LedgerStore(tmp_path / "iou.db", tmp_path / "exports", tmp_path / "attachments")
+    store = LedgerStore(tmp_path / "iou.db", tmp_path / "exports")
     store.create_group("hh-group", "Household & Friends", export_owner_person_id="household")
     store.add_member("hh-group", "household", role="owner", display_name="Household")
     store.add_member("hh-group", "bob", role="member", display_name="Bob")

@@ -33,7 +33,6 @@ def _make_store(tmp_path: Path) -> LedgerStore:
     store = LedgerStore(
         tmp_path / "ledger.db",
         tmp_path / "exports",
-        tmp_path / "attachments",
         cursor_secret="test-secret-0123456789abcdef",
     )
     store.create_group(
@@ -166,7 +165,8 @@ def test_delegate_web_ui_perspective_and_write(tmp_path: Path) -> None:
     assert resp.status_code == 200
     assert "Acting as Alice &amp; Carol" in resp.text
     assert "-EUR 100.00" in resp.text
-    assert '<option value="household" selected>' in resp.text
+    form = client.get("/groups/household-counterparty/entries/new")
+    assert '<option value="household" selected>' in form.text
 
     csrf = make_csrf_token("csrf-test-secret", "carol", "sub-carol")
     post = client.post(
@@ -208,7 +208,7 @@ def test_delegate_mcp_tools_and_cli(
     capsys.readouterr()
 
     settings = Settings(data_dir=tmp_path, export_dir=tmp_path / "exports")
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     mcp = create_mcp(settings, store)
 
     async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -263,13 +263,6 @@ def test_delegate_security_attribution_cursors_and_orphans(tmp_path: Path) -> No
         amount_minor=1000,
         kind="expense",
         description="Private",
-    )
-    other_att = store.add_attachment(
-        "other-group",
-        other_entry.id,
-        "bob",
-        data=b"%PDF-1.4\n%fake\n",
-        original_filename="secret.pdf",
     )
 
     # 1. Delegate-as-party rejection (paid_by, shares, counterparty).
@@ -326,19 +319,8 @@ def test_delegate_security_attribution_cursors_and_orphans(tmp_path: Path) -> No
         amount_minor=3000,
         kind="expense",
     )
-    att = store.add_attachment(
-        "household-counterparty",
-        e1.id,
-        "carol",
-        data=b"%PDF-1.4\n%receipt\n",
-        original_filename="receipt.pdf",
-    )
-    assert att.uploaded_by == "carol"
     with pytest.raises(LedgerError) as exc_info:
         store.get_entry("other-group", other_entry.id, "alice")
-    assert exc_info.value.code == ErrorCode.FORBIDDEN
-    with pytest.raises(LedgerError) as exc_info:
-        store.get_attachment_with_bytes("other-group", other_att.id, "alice")
     assert exc_info.value.code == ErrorCode.FORBIDDEN
 
     # 3. Soft-delete / undo attribution via MCP.
@@ -349,7 +331,8 @@ def test_delegate_security_attribution_cursors_and_orphans(tmp_path: Path) -> No
         tok = person_context.set("carol")
         try:
             d = await mcp.call_tool(
-                "iou_delete_entry", {"group_id": "household-counterparty", "entry_id": e1.id}
+                "iou_delete_entry",
+                {"group_id": "household-counterparty", "entry_id": e1.id, "reason": "typo"},
             )
             u = await mcp.call_tool(
                 "iou_undo_delete", {"group_id": "household-counterparty", "entry_id": e1.id}

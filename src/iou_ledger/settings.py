@@ -70,10 +70,6 @@ class Settings:
         return self.data_dir / "iou_ledger.db"
 
     @property
-    def attachments_dir(self) -> Path:
-        return self.data_dir / "attachments"
-
-    @property
     def resolved_export_dir(self) -> Path:
         return self.export_dir if self.export_dir is not None else self.data_dir / "exports"
 

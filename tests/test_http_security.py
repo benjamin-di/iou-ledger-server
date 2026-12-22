@@ -31,7 +31,7 @@ def _make_gateway_app(tmp_path: Path):
         backend_tokens=(VALID_BEARER,),
         auth_mode="gateway",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     store.create_group("demo-group", "Demo")
     store.add_member("demo-group", "alice")
     return create_mcp_http_app(settings, store)
@@ -39,7 +39,7 @@ def _make_gateway_app(tmp_path: Path):
 
 def test_gateway_mode_refuses_startup_without_backend_token(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path, backend_tokens=(), auth_mode="gateway")
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     with pytest.raises(ValueError, match="IOU_LEDGER_BACKEND_TOKENS"):
         create_mcp_http_app(settings, store)
 
@@ -126,7 +126,7 @@ async def test_standalone_multi_user_token_isolation(tmp_path: Path) -> None:
         allowed_hosts=("127.0.0.1", "localhost"),
         auth_mode="standalone",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     store.create_group("demo-group", "Demo")
     store.add_member("demo-group", "alice")
     store.set_standalone_token("alice", ALICE_TOKEN)

@@ -526,7 +526,7 @@ wheels = [
 
 [[package]]
 name = "iou-ledger"
-version = "1.6.10"
+version = "2.0.2"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },

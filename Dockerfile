@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     IOU_LEDGER_EXPORT_DIR=/data/exports \
     PATH=/app/.venv/bin:$PATH
 RUN useradd --uid 1000 --create-home iou \
-    && mkdir -p /data/exports /data/attachments \
+    && mkdir -p /data/exports \
     && chown -R 1000:1000 /data
 WORKDIR /app
 

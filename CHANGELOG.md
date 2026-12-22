@@ -1,5 +1,84 @@
 # Changelog
 
+## [2.0.2] - 2026-12-22
+
+### Fixed
+
+- Use invented amounts throughout the conversion tests.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 2.0.1. The application itself is unchanged.
+
+## [2.0.1] - 2026-12-22
+
+### Fixed
+
+- List every web path in the README, so a front server that admits only listed paths can be updated before an upgrade. Version 2.0.0 added paths without saying so; admit them if that version shows missing pages.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 2.0.0. The application itself is unchanged.
+
+## [2.0.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** Require a reason to delete an entry someone else recorded, or to change its money.
+- Start the group page with the balance and the entries. Adding, settling and converting open their own forms, which keep what was typed after an error.
+- Ask who owes whom on the conversion form instead of inferring it.
+
+### Added
+
+- Correct an entry in place on the web or with `iou_edit_entry`. The history keeps the old and new values.
+- Cancel a debt that was real but has ended, on the web or with `iou_reverse_entry`. Balances before that date stay as they were.
+- Open any entry to see who changed what, when and why.
+- Search and filter entries, page through all of them, see the balance after each one, and download a CSV statement.
+- Record loans as their own type, and link entries to an invoice, receipt or contract.
+- Show every member's balance in groups of three or more, and display names in tool results.
+- Email subscribers about corrections and cancellations, with the reason.
+
+### Removed
+
+- **Breaking:** Unused attachment code and the empty `attachments` and `attachment_count` fields in tool results. The database table stays.
+
+### Fixed
+
+- Show entries older than the latest 100.
+- Show the reason given for a deletion.
+- Refuse extreme rates, amounts and page numbers with a message instead of an error page.
+- Keep what was typed when creating a group fails.
+- Count an entry that was created, deleted and restored between two emails only once.
+
+### Upgrade
+
+- Action required: Agents that delete another person's entry, or change its money, must pass `reason`. Readers of `attachments` and `attachment_count` must stop expecting them; both were always empty. New database columns are added on first start.
+- Rollback: Compatible with 1.7.0. That version shows loans as opening balances, and it does not list corrections in the history.
+
+## [1.7.0] - 2026-12-22
+
+### Added
+
+- Refuse a repeated write of the same money as `possible_duplicate` and return the existing entry. Agents repeat with `allow_duplicate=true`, and the web page asks, when it really happened twice.
+- Accept `paid_by_from` in `iou_convert_balance`, so groups with three or more members can convert balances. Previews name the debtor and creditor.
+- Accept the actual target amount without a rate in `iou_convert_balance`.
+- Include the specific cause as `detail` in tool errors.
+
+### Fixed
+
+- Keep a recorded entry successful when its accounting export cannot be written. A background check rewrites any snapshot that differs from the ledger.
+- Record the exchange rate that the two amounts imply, and refuse a supplied rate that contradicts them.
+- Refuse unknown currency codes, and settlements or opening balances that name the payer as recipient.
+- Ask agents to name both people when confirming a large conversion, so an approval cannot apply in the opposite direction.
+- Rewrite accounting snapshots the accounting side would reject, and refuse a member named `latest`, whose file would replace the owner snapshot.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 1.6.10. That version can record a retried write twice.
+
 ## [1.6.10] - 2026-12-22
 
 ### Fixed

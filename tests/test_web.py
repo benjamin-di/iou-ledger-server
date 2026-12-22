@@ -1,4 +1,4 @@
-"""Tests for the separate Web UI app, CSRF, OIDC auth injection, and attachment safety."""
+"""Tests for the separate Web UI app, CSRF, OIDC auth injection, and group pages."""
 
 from __future__ import annotations
 
@@ -18,8 +18,6 @@ from joserfc.jwk import RSAKey
 from signin_window.oidc import BrowserAuth, OIDCConfig
 
 import iou_ledger
-from iou_ledger.attachments import read_attachment_bytes
-from iou_ledger.results import ErrorCode, LedgerError
 from iou_ledger.settings import Settings
 from iou_ledger.store import LedgerStore
 from iou_ledger.web import create_web_app, make_csrf_token
@@ -43,7 +41,7 @@ def _make_web(tmp_path: Path):
         allowed_hosts=("127.0.0.1", "localhost"),
         csrf_secret="test-csrf-secret-0123456789abcdef",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     store.create_group("demo-group", "Demo Shared", export_owner_person_id="alice")
     store.add_member("demo-group", "alice", role="owner")
     store.add_member("demo-group", "bob", role="member")
@@ -57,6 +55,46 @@ def test_package_version_matches_pyproject() -> None:
         (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
     )
     assert iou_ledger.__version__ == pyproject["project"]["version"]
+
+
+# Front servers commonly admit only listed paths. A route added here must reach that list, and be
+# deployed there, before the release that uses it; otherwise visitors get "Page not found".
+_ENTRY = "/groups/{group_id}/entries/{entry_id}"
+ROUTES = {
+    "GET": {
+        "/",
+        "/health",
+        "/static/app.js",
+        "/connections/",
+        "/groups/new",
+        "/groups/{group_id}",
+        "/groups/{group_id}/convert",
+        "/groups/{group_id}/statement.csv",
+        "/groups/{group_id}/entries/new",
+        _ENTRY,
+        f"{_ENTRY}/edit",
+    },
+    "POST": {
+        "/groups/new",
+        *(
+            f"/groups/{{group_id}}/{name}"
+            for name in ("members", "delegates", "entries", "convert")
+        ),
+        *(f"{_ENTRY}/{name}" for name in ("edit", "reverse", "delete", "undo", "flag", "resolve")),
+    },
+}
+
+
+def test_routes_match_the_documented_deployment_contract(tmp_path: Path) -> None:
+    _, _, _, app = _make_web(tmp_path)
+    found: dict[str, set[str]] = {"GET": set(), "POST": set()}
+    for route in app.app.routes:
+        for method in route.methods - {"HEAD"}:
+            found[method].add(route.path)
+    assert found == ROUTES
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    for path in ROUTES["GET"] | ROUTES["POST"]:
+        assert f"`{path}`" in readme, path
 
 
 @pytest.mark.asyncio
@@ -186,22 +224,8 @@ async def test_web_ui_auth_csrf_crud_and_isolation(tmp_path: Path) -> None:
             )
         ).status_code == 403
 
-        # Expense with counterparty fails closed with 400
+        # A recipient belongs to transfers; the form hides it for expenses and it is ignored.
         auth.current_user = {"sub": "sub-alice", "name": "Alice", "claims": {"person_id": "alice"}}
-        r_exp_cp = await client.post(
-            "/groups/demo-group/entries",
-            data={
-                "csrf_token": csrf,
-                "date": "2026-11-15",
-                "kind": "expense",
-                "currency": "EUR",
-                "amount": "10.00",
-                "paid_by": "alice",
-                "counterparty": "bob",
-            },
-        )
-        assert r_exp_cp.status_code == 400
-
         # Notice allowlist: known key renders fixed message; arbitrary query text is not reflected
         r_notice_ok = await client.get("/groups/demo-group?notice=entry_recorded")
         assert r_notice_ok.status_code == 200
@@ -213,48 +237,10 @@ async def test_web_ui_auth_csrf_crud_and_isolation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_retired_upload_and_attachment_routes_return_404(tmp_path: Path) -> None:
-    settings, store, auth, app = _make_web(tmp_path)
-    entry = store.add_entry(
-        "demo-group",
-        "alice",
-        date="2026-11-15",
-        currency="EUR",
-        amount_minor=15000,
-        kind="expense",
-    )
-    auth.current_user = {"sub": "sub-alice", "name": "Alice", "claims": {"person_id": "alice"}}
-    csrf = make_csrf_token(settings.csrf_secret, "alice", "sub-alice")
-
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
-        r_grp = await client.get("/groups/demo-group")
-        assert r_grp.status_code == 200
-        assert "/upload" not in r_grp.text
-        assert ">Invoice<" not in r_grp.text
-
-        assert (
-            await client.get(f"/groups/demo-group/entries/{entry.id}/upload")
-        ).status_code == 404
-        assert (
-            await client.post(
-                f"/groups/demo-group/entries/{entry.id}/upload",
-                data={"csrf_token": csrf},
-            )
-        ).status_code == 404
-        assert (await client.get("/groups/demo-group/attachments/att_123")).status_code == 404
-
-    # Direct path traversal attempt in read_attachment_bytes remains rejected
-    with pytest.raises(LedgerError) as exc_info:
-        read_attachment_bytes(settings.attachments_dir, "../iou_ledger.db")
-    assert exc_info.value.code == ErrorCode.ATTACHMENT_INVALID
-
-
-@pytest.mark.asyncio
 async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_path: Path) -> None:
     import json
 
-    from iou_ledger.templates import WEB_APP_JS_CSP_HASH
+    from iou_ledger.web_assets import WEB_APP_JS_CSP_HASH
 
     rates_path = tmp_path / "fx-rates.json"
     rates_path.write_text(
@@ -277,7 +263,7 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         allowed_hosts=("127.0.0.1", "localhost"),
         csrf_secret="test-csrf-secret-0123456789abcdef",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     store.create_group("pair-fx", "Pair FX", export_owner_person_id="alice")
     store.add_member("pair-fx", "alice", role="owner", display_name="Alice Example")
     store.add_member("pair-fx", "bob", role="member", display_name="Bob Example")
@@ -311,12 +297,15 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         r_alice = await client.get("/groups/pair-fx")
         assert r_alice.status_code == 200
         assert WEB_APP_JS_CSP_HASH in r_alice.headers["content-security-policy"]
-        assert 'data-settle-trigger="1"' in r_alice.text
-        assert 'data-debtor="bob" data-creditor="alice"' in r_alice.text
-        assert 'data-convert-trigger="1"' in r_alice.text
-        assert "data-fx-rates=" in r_alice.text
-        assert "Auto-filled as of 2026-11-10 (stale &gt; 7 days)" in r_alice.text
-        assert "<summary>Record an opening balance</summary>" in r_alice.text
+        assert "Bob Example owes you" in r_alice.text
+        settle = "kind=settlement&amp;currency=USD&amp;amount=200.00&amp;paid_by=bob"
+        assert settle in r_alice.text
+        r_convert = await client.get(
+            "/groups/pair-fx/convert?from_currency=USD&from_amount=200.00&paid_by=bob"
+        )
+        assert "data-fx-rates=" in r_convert.text
+        assert "Auto-filled as of 2026-11-10 (stale &gt; 7 days)" in r_convert.text
+        assert 'name="to_amount" type="text" inputmode="decimal" value="182.89"' in r_convert.text
 
         # 2. Bob sees Settle with debtor=bob, creditor=alice (since Bob's balance is negative)
         auth.current_user = {
@@ -326,7 +315,8 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         }
         r_bob = await client.get("/groups/pair-fx")
         assert r_bob.status_code == 200
-        assert 'data-debtor="bob" data-creditor="alice"' in r_bob.text
+        assert "you owe Alice Example" in r_bob.text
+        assert settle in r_bob.text
 
         # 3. Bob flags USD entry; top callout banner + badge + Resolve control appear
         r_flag = await client.post(
@@ -337,10 +327,10 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         assert "notice=entry_flagged" in r_flag.headers["location"]
 
         r_flagged_page = await client.get("/groups/pair-fx")
-        assert "1 flagged entry" in r_flagged_page.text
-        assert "Flagged" in r_flagged_page.text
+        assert "1 open question" in r_flagged_page.text
         assert "Bob Example: Verify USD amount" in r_flagged_page.text
-        assert f"/groups/pair-fx/entries/{e_usd.id}/resolve" in r_flagged_page.text
+        r_entry = await client.get(f"/groups/pair-fx/entries/{e_usd.id}")
+        assert f"/groups/pair-fx/entries/{e_usd.id}/resolve" in r_entry.text
 
         # 4. Alice resolves with a note; Resolved note <details> appears, banner disappears
         auth.current_user = {
@@ -356,9 +346,10 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         assert "notice=entry_resolved" in r_res.headers["location"]
 
         r_resolved_page = await client.get("/groups/pair-fx")
-        assert "flagged entry" not in r_resolved_page.text
-        assert "<summary>Resolved note</summary>" in r_resolved_page.text
-        assert "Resolved by Alice Example: Matches bank slip" in r_resolved_page.text
+        assert "open question" not in r_resolved_page.text
+        r_entry = await client.get(f"/groups/pair-fx/entries/{e_usd.id}")
+        assert "answered the question" in r_entry.text
+        assert "Matches bank slip" in r_entry.text and "Verify USD amount" in r_entry.text
 
         # 5. Alice converts USD 200.00 -> EUR via POST /groups/pair-fx/convert
         r_conv = await client.post(
@@ -380,8 +371,8 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         # Collapsed single FX row renders with FX badge and both deltas
         r_fx_page = await client.get("/groups/pair-fx")
         assert r_fx_page.status_code == 200
-        assert '<span class="badge info">FX</span>' in r_fx_page.text
-        assert "USD 200.00 -&gt; EUR 182.89" in r_fx_page.text
+        assert r_fx_page.text.count('<span class="badge info">Conversion</span>') == 1
+        assert "USD 200.00 → EUR 182.89" in r_fx_page.text
         assert "-USD 200.00" in r_fx_page.text
         assert "EUR 182.89" in r_fx_page.text
 
@@ -393,7 +384,7 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
             data={"csrf_token": alice_csrf, "reason": "Check FX rate"},
         )
         r_fx_flagged = await client.get("/groups/pair-fx")
-        assert "1 flagged entry" in r_fx_flagged.text
+        assert "1 open question" in r_fx_flagged.text
 
         # Deleting the FX row deletes both legs atomically
         await client.post(
@@ -407,10 +398,9 @@ async def test_web_ui_flag_resolve_promoted_settlement_and_fx_conversion(tmp_pat
         store.add_member("trio-ui", "alice")
         store.add_member("trio-ui", "bob")
         store.add_member("trio-ui", "carol")
-        r_trio = await client.get("/groups/trio-ui")
+        r_trio = await client.get("/groups/trio-ui/entries/new?kind=settlement")
         assert r_trio.status_code == 200
         assert "Select recipient" in r_trio.text
-        assert "Select creditor" in r_trio.text
 
 
 def test_oidc_mode_requires_non_empty_required_group(tmp_path: Path) -> None:
@@ -422,7 +412,7 @@ def test_oidc_mode_requires_non_empty_required_group(tmp_path: Path) -> None:
         oidc_client_id="iou-ledger",
         oidc_required_group="",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     with pytest.raises(ValueError, match="IOU_LEDGER_OIDC_REQUIRED_GROUP"):
         create_web_app(settings, store)
 
@@ -467,7 +457,7 @@ def oidc_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         oidc_required_group="iou-users",
         csrf_secret="test-csrf-secret-0123456789abcdef",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     store.create_group("demo-group", "Demo Shared", export_owner_person_id="alice")
     store.add_member("demo-group", "alice", role="owner")
 
@@ -671,7 +661,7 @@ async def test_web_ui_pocket_id_display_names_and_split_modes(tmp_path: Path) ->
         allowed_hosts=("127.0.0.1", "localhost"),
         csrf_secret="test-csrf-secret-0123456789abcdef",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     uuid_member = SYNTHETIC_PERSON_ID
     store.create_group("pair-group", "Pair Shared", export_owner_person_id="alice")
     store.add_member("pair-group", "alice", role="owner", display_name="Alice Example")
@@ -699,12 +689,12 @@ async def test_web_ui_pocket_id_display_names_and_split_modes(tmp_path: Path) ->
         assert "javascript" in r_js.headers["content-type"]
         assert r_js.headers["x-content-type-options"] == "nosniff"
 
-        r_grp = await client.get("/groups/pair-group")
+        r_grp = await client.get("/groups/pair-group/entries/new")
         assert r_grp.status_code == 200
-        from iou_ledger.templates import WEB_APP_JS_CSP_HASH
+        from iou_ledger.web_assets import WEB_APP_JS_CSP_HASH
 
         assert WEB_APP_JS_CSP_HASH in r_grp.headers["content-security-policy"]
-        assert "100% Bob" in r_grp.text
+        assert "Bob owes all" in r_grp.text
         assert "Custom %" in r_grp.text
         assert "Exact" in r_grp.text
         assert f'<option value="{uuid_member}">Bob Example</option>' in r_grp.text
@@ -841,7 +831,7 @@ async def test_web_ui_pocket_id_display_names_and_split_modes(tmp_path: Path) ->
         # Verify rendered entry rows show display names & split summary
         r_grp_after = await client.get("/groups/pair-group")
         assert r_grp_after.status_code == 200
-        assert "Paid by Alice Example · 100% Bob Example" in r_grp_after.text
+        assert "2026-11-27 · Paid by Alice Example<" in r_grp_after.text
         assert "Alice Example 30%, Bob Example 70%" in r_grp_after.text
 
         # Verify iou-export/1 remains strictly zero-PII (no display names leaked)
@@ -861,7 +851,6 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
     closed_store = LedgerStore(
         closed_settings.db_path,
         closed_settings.resolved_export_dir,
-        closed_settings.attachments_dir,
     )
     closed_auth = FakeBrowserAuth()
     closed_auth.current_user = {
@@ -884,7 +873,7 @@ async def test_admin_gated_group_creation_shared_party_and_settings(tmp_path: Pa
         oidc_admin_group="iou-admins",
         shared_party_raw="household:Alice & Bob:alice,bob",
     )
-    store = LedgerStore(settings.db_path, settings.resolved_export_dir, settings.attachments_dir)
+    store = LedgerStore(settings.db_path, settings.resolved_export_dir)
     store.upsert_person(SYNTHETIC_PERSON_ID, "Carol Friend")
     store.upsert_person("bob", "Bob Example")
     auth = FakeBrowserAuth()
@@ -1117,7 +1106,8 @@ async def test_web_ui_hides_zero_balance_currencies(tmp_path: Path) -> None:
         assert r_demo.status_code == 200
         assert "EUR 100.00" in r_demo.text
         assert "NZD 0.00" not in r_demo.text
-        assert '<option value="NZD">NZD</option>' in r_demo.text
+        r_form = await client.get("/groups/demo-group/entries/new")
+        assert '<option value="NZD">NZD</option>' in r_form.text
 
         r_settled = await client.get("/groups/settled-group")
         assert r_settled.status_code == 200

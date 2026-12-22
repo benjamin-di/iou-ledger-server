@@ -69,9 +69,13 @@ def build_export_v1(
     )
 
 
-def _atomic_write_json(target: Path, payload: dict[str, object]) -> None:
+def _encode(snapshot: IouExportV1) -> bytes:
+    payload = snapshot.model_dump(mode="json", by_alias=True)
+    return (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
+
+
+def _atomic_write(target: Path, encoded: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -92,35 +96,53 @@ def _atomic_write_json(target: Path, payload: dict[str, object]) -> None:
         raise LedgerError(ErrorCode.INTERNAL_ERROR, "failed to write export file") from exc
 
 
+def _targets(export_dir: Path, group: GroupRecord) -> list[tuple[str, list[Path]]]:
+    """Return each person's snapshot owner id and the files that carry it."""
+    owner = group.export_owner_person_id
+    people = set(group.members)
+    if owner:
+        people.add(owner)
+    folder = export_dir / group.id
+    return [
+        (pid, [folder / f"{pid}.json"] + ([folder / "latest.json"] if pid == owner else []))
+        for pid in sorted(people)
+    ]
+
+
+def exports_current(
+    export_dir: Path, group: GroupRecord, entries: list[EntryRecord], *, now: datetime
+) -> bool:
+    """True when every snapshot is byte for byte what the ledger would write this UTC month."""
+    for person_id, paths in _targets(export_dir, group):
+        for path in paths:
+            try:
+                stored = path.read_bytes()
+                exported_at = datetime.strptime(
+                    json.loads(stored)["exported_at"], "%Y-%m-%dT%H:%M:%SZ"
+                ).replace(tzinfo=timezone.utc)
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+            if (exported_at.year, exported_at.month) != (now.year, now.month):
+                return False
+            snapshot = build_export_v1(group.id, person_id, entries, exported_at=exported_at)
+            if stored != _encode(snapshot):
+                return False
+    return True
+
+
 def write_group_exports(
     export_dir: Path,
     group: GroupRecord,
     entries: list[EntryRecord],
-    member_ids: list[str],
     *,
     exported_at: datetime | None = None,
 ) -> list[Path]:
     """Atomically write <export_dir>/<group_id>/<person_id>.json and optional latest.json."""
     written: list[Path] = []
-    targets = sorted(set(member_ids))
-    if group.export_owner_person_id and group.export_owner_person_id not in targets:
-        targets.append(group.export_owner_person_id)
-
-    for person_id in targets:
-        snapshot = build_export_v1(
-            group.id,
-            person_id,
-            entries,
-            exported_at=exported_at,
-        )
-        payload = snapshot.model_dump(mode="json", by_alias=True)
-        person_path = export_dir / group.id / f"{person_id}.json"
-        _atomic_write_json(person_path, payload)
-        written.append(person_path)
-
-        if group.export_owner_person_id and person_id == group.export_owner_person_id:
-            latest_path = export_dir / group.id / "latest.json"
-            _atomic_write_json(latest_path, payload)
-            written.append(latest_path)
-
+    for person_id, paths in _targets(export_dir, group):
+        snapshot = build_export_v1(group.id, person_id, entries, exported_at=exported_at)
+        encoded = _encode(snapshot)
+        for path in paths:
+            _atomic_write(path, encoded)
+            written.append(path)
     return written

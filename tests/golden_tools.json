@@ -84,11 +84,12 @@
           "type": "boolean"
         },
         "kind": {
-          "description": "Optional entry kind filter: opening, expense, or settlement.",
+          "description": "Optional kind filter.",
           "enum": [
-            "opening",
             "expense",
-            "settlement"
+            "settlement",
+            "loan",
+            "opening"
           ],
           "type": "string"
         },
@@ -96,6 +97,11 @@
           "default": 25,
           "description": "Maximum entries per page (1-100).",
           "type": "integer"
+        },
+        "query": {
+          "default": "",
+          "description": "Optional words to find in descriptions and notes.",
+          "type": "string"
         },
         "response_format": {
           "default": "concise",
@@ -122,7 +128,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Return full details, shares, attachments, and audit events for one entry.",
+    "description": "Return full details, shares, evidence link, and the change history of one entry.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -151,10 +157,15 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Add an opening, expense, or settlement entry in exact integer minor units with soft-cap review.",
+    "description": "Add an expense, settlement, loan, or opening entry in exact integer minor units with soft-cap review.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "allow_duplicate": {
+          "default": false,
+          "description": "Set true only if the user says it really happened twice.",
+          "type": "boolean"
+        },
         "amount_minor": {
           "description": "Positive integer total amount in currency minor units (e.g. cents).",
           "type": "integer"
@@ -165,7 +176,7 @@
           "type": "boolean"
         },
         "counterparty": {
-          "description": "Optional recipient person_id for a settlement or opening entry when shares are omitted.",
+          "description": "Optional recipient person_id for a settlement, loan or opening entry when shares are omitted.",
           "type": "string"
         },
         "currency": {
@@ -181,17 +192,23 @@
           "description": "Short human description (excluded from iou-export/1).",
           "type": "string"
         },
+        "evidence_url": {
+          "default": "",
+          "description": "Optional https link to the invoice, receipt or contract.",
+          "type": "string"
+        },
         "group_id": {
           "description": "Group slug.",
           "type": "string"
         },
         "kind": {
           "default": "expense",
-          "description": "Entry kind: 'expense', 'opening', or 'settlement'.",
+          "description": "expense (shared cost), settlement (paying back), loan (money lent), opening (carried-over balance).",
           "enum": [
-            "opening",
             "expense",
-            "settlement"
+            "settlement",
+            "loan",
+            "opening"
           ],
           "type": "string"
         },
@@ -230,7 +247,133 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Soft-delete an entry (reversible with iou_undo_delete) and read back updated state.",
+    "description": "Correct a wrongly recorded entry in place; omitted fields stay, and the history keeps the old values.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "amount_minor": {
+          "description": "New total in minor units.",
+          "type": "integer"
+        },
+        "confirmed_revision": {
+          "description": "The revision of the preview the user approved.",
+          "type": "integer"
+        },
+        "currency": {
+          "description": "ISO-4217 code.",
+          "type": "string"
+        },
+        "date": {
+          "description": "YYYY-MM-DD.",
+          "type": "string"
+        },
+        "description": {
+          "description": "New description.",
+          "type": "string"
+        },
+        "entry_id": {
+          "description": "Entry ID to correct.",
+          "type": "string"
+        },
+        "evidence_url": {
+          "description": "https link to the document; empty string removes it.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "New kind.",
+          "enum": [
+            "expense",
+            "settlement",
+            "loan",
+            "opening"
+          ],
+          "type": "string"
+        },
+        "notes": {
+          "description": "New notes.",
+          "type": "string"
+        },
+        "paid_by": {
+          "description": "Who paid.",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "description": "Why. Required to change money someone else recorded.",
+          "type": "string"
+        },
+        "shares": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "New shares summing to the total.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id"
+      ],
+      "type": "object"
+    },
+    "name": "iou_edit_entry",
+    "title": "Correct ledger entry"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Cancel an entry that was right when recorded, from the given date on, with a linked settlement for the full amount owed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmed_revision": {
+          "description": "The revision of the preview the user approved.",
+          "type": "integer"
+        },
+        "date": {
+          "description": "Date the cancellation or refund took effect (YYYY-MM-DD).",
+          "type": "string"
+        },
+        "entry_id": {
+          "description": "Entry ID to reverse.",
+          "type": "string"
+        },
+        "group_id": {
+          "description": "Group slug.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "What happened.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group_id",
+        "entry_id",
+        "date",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "iou_reverse_entry",
+    "title": "Reverse ledger entry"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Soft-delete an entry that was never right (undo with iou_undo_delete). If the debt was real but has since been cancelled or refunded, use iou_reverse_entry.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -244,7 +387,7 @@
         },
         "reason": {
           "default": "",
-          "description": "Optional audit reason for deleting the entry.",
+          "description": "Why. Required if someone else recorded the entry.",
           "type": "string"
         }
       },
@@ -365,13 +508,18 @@
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "allow_duplicate": {
+          "default": false,
+          "description": "Set true only if the user says it really happened twice.",
+          "type": "boolean"
+        },
         "confirmed": {
           "default": false,
           "description": "Set true after confirming a soft-cap preview.",
           "type": "boolean"
         },
         "counterparty": {
-          "description": "Optional creditor person_id.",
+          "description": "Who is owed the source balance; required with 3+ members.",
           "type": "string"
         },
         "date": {
@@ -395,12 +543,16 @@
           "description": "Group slug.",
           "type": "string"
         },
+        "paid_by_from": {
+          "description": "Who owes the source balance; required with 3+ members.",
+          "type": "string"
+        },
         "rate": {
-          "description": "Positive decimal rate: 1 from_currency in to_currency.",
+          "description": "Decimal rate, 1 from_currency in to_currency; or to_amount_minor.",
           "type": "string"
         },
         "to_amount_minor": {
-          "description": "Optional explicit target amount in minor units.",
+          "description": "Actual target amount in minor units; the rate is derived from it.",
           "type": "integer"
         },
         "to_currency": {
@@ -413,8 +565,7 @@
         "date",
         "from_currency",
         "from_amount_minor",
-        "to_currency",
-        "rate"
+        "to_currency"
       ],
       "type": "object"
     },

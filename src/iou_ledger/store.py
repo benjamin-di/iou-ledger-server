@@ -6,6 +6,8 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import re
 import sqlite3
 import threading
 import uuid
@@ -16,11 +18,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from .attachments import read_attachment_bytes, save_attachment_bytes
-from .export import write_group_exports
-from .fx import convert_minor_amount, derive_fx_rate, format_fx_rate, parse_fx_rate
+from .export import exports_current, write_group_exports
+from .fx import format_fx_rate, resolve_conversion
 from .models import (
-    AttachmentRecord,
+    MONEY_FIELDS,
     DelegateRecord,
     EntryEventRecord,
     EntryKind,
@@ -28,14 +29,22 @@ from .models import (
     EntryShare,
     GroupRecord,
     MemberRecord,
+    WriteKind,
     format_money,
     minor_units_for,
+    reversal_terms,
+    split_kind,
     validate_currency,
     validate_date,
+    validate_evidence_url,
     validate_group_id,
+    validate_new_currency,
+    validate_party_id,
     validate_person_id,
 )
-from .results import ErrorCode, LedgerError
+from .results import ErrorCode, LedgerError, PossibleDuplicate
+
+logger = logging.getLogger("iou_ledger.store")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS groups (
@@ -100,6 +109,9 @@ CREATE TABLE IF NOT EXISTS entries (
     flag_resolved_at TEXT,
     flag_resolution TEXT,
     fx_pair_id TEXT,
+    loan INTEGER NOT NULL DEFAULT 0,
+    evidence_url TEXT NOT NULL DEFAULT '',
+    reverses_entry_id TEXT,
     FOREIGN KEY (group_id) REFERENCES groups(id)
 );
 
@@ -138,6 +150,7 @@ BEGIN
     SELECT RAISE(ABORT, 'entry_events is append-only');
 END;
 
+-- Retired feature. Kept because backups and older releases still read the table.
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY,
     group_id TEXT NOT NULL,
@@ -173,6 +186,19 @@ _ENTRY_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("flag_resolved_at", "TEXT"),
     ("flag_resolution", "TEXT"),
     ("fx_pair_id", "TEXT"),
+    ("loan", "INTEGER NOT NULL DEFAULT 0"),
+    ("evidence_url", "TEXT NOT NULL DEFAULT ''"),
+    ("reverses_entry_id", "TEXT"),
+)
+
+
+_FIRST_LEG_ONLY = (
+    "(fx_pair_id IS NULL OR rowid = "
+    "(SELECT MIN(leg.rowid) FROM entries leg WHERE leg.fx_pair_id = entries.fx_pair_id))"
+)
+_EITHER_LEG = (
+    " OR EXISTS (SELECT 1 FROM entries leg "
+    "WHERE leg.fx_pair_id = entries.fx_pair_id AND leg.currency = ?)"
 )
 
 
@@ -191,18 +217,15 @@ class LedgerStore:
         self,
         db_path: Path,
         export_dir: Path,
-        attachments_dir: Path,
         *,
         cursor_secret: str = "default-cursor-secret",
     ) -> None:
         self.db_path = db_path
         self.export_dir = export_dir
-        self.attachments_dir = attachments_dir
         self._cursor_secret = cursor_secret.encode("utf-8")
         self._write_lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
-        self.attachments_dir.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     def _connect(
@@ -244,6 +267,15 @@ class LedgerStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entries_group_fx_pair "
                 "ON entries (group_id, fx_pair_id) WHERE fx_pair_id IS NOT NULL"
+            )
+            # An entry has at most one active reversal, whatever path writes it.
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_active_reversal "
+                "ON entries (reverses_entry_id) "
+                "WHERE reverses_entry_id IS NOT NULL AND deleted = 0"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entry_events_entry ON entry_events (entry_id, seq)"
             )
 
     def integrity_check(self) -> bool:
@@ -343,7 +375,7 @@ class LedgerStore:
         clean_name = name.strip()
         if not clean_name or len(clean_name) > 120:
             raise LedgerError(ErrorCode.INVALID_ARGUMENT, "group name must be 1-120 characters")
-        owner = validate_person_id(export_owner_person_id) if export_owner_person_id else None
+        owner = validate_party_id(export_owner_person_id) if export_owner_person_id else None
         now = _now_iso()
         try:
             with self._write_lock, self._write_tx() as conn:
@@ -378,7 +410,7 @@ class LedgerStore:
             raise LedgerError(ErrorCode.INVALID_ARGUMENT, "group name must be 1-120 characters")
         seen: list[str] = []
         for raw_member in members:
-            pid = validate_person_id(raw_member)
+            pid = validate_party_id(raw_member)
             if pid not in seen:
                 seen.append(pid)
         if len(seen) < 2:
@@ -386,7 +418,7 @@ class LedgerStore:
                 ErrorCode.INVALID_ARGUMENT, "group requires at least 2 distinct members"
             )
         member_set = set(seen)
-        owner = validate_person_id(export_owner_person_id) if export_owner_person_id else None
+        owner = validate_party_id(export_owner_person_id) if export_owner_person_id else None
         if owner is not None and owner not in member_set:
             raise LedgerError(
                 ErrorCode.INVALID_ARGUMENT,
@@ -463,7 +495,7 @@ class LedgerStore:
                             """,
                             (pid, label, now),
                         )
-                self.export_group(gid)
+                self._export_after_commit(gid)
         except sqlite3.IntegrityError as exc:
             raise LedgerError(ErrorCode.CONFLICT, "group already exists") from exc
         return GroupRecord(
@@ -483,7 +515,7 @@ class LedgerStore:
         display_name: str | None = None,
     ) -> MemberRecord:
         gid = validate_group_id(group_id)
-        pid = validate_person_id(person_id)
+        pid = validate_party_id(person_id)
         if role not in {"member", "owner"}:
             raise LedgerError(ErrorCode.INVALID_ARGUMENT, "role must be 'member' or 'owner'")
         now = _now_iso()
@@ -511,7 +543,7 @@ class LedgerStore:
                 )
             if display_name:
                 self.upsert_person(pid, display_name)
-            self.export_group(gid)
+            self._export_after_commit(gid)
         return MemberRecord(group_id=gid, person_id=pid, role=role, added_at=now)
 
     def add_delegate(
@@ -721,26 +753,22 @@ class LedgerStore:
                 EntryShare(person_id=str(srow["person_id"]), share_minor=int(srow["share_minor"]))
             )
 
-        att_rows = conn.execute(
-            f"SELECT * FROM attachments WHERE entry_id IN ({placeholders}) ORDER BY created_at, id",
-            entry_ids,
-        ).fetchall()
-        atts_by_entry: dict[str, list[AttachmentRecord]] = {}
-        for arow in att_rows:
-            atts_by_entry.setdefault(str(arow["entry_id"]), []).append(
-                AttachmentRecord(
-                    id=str(arow["id"]),
-                    group_id=str(arow["group_id"]),
-                    entry_id=str(arow["entry_id"]),
-                    original_filename=str(arow["original_filename"]),
-                    content_type=str(arow["content_type"]),
-                    size_bytes=int(arow["size_bytes"]),
-                    sha256=str(arow["sha256"]),
-                    storage_relpath=str(arow["storage_relpath"]),
-                    uploaded_by=str(arow["uploaded_by"]),
-                    created_at=str(arow["created_at"]),
-                )
-            )
+        revisions = {
+            str(r["entry_id"]): int(r["revision"])
+            for r in conn.execute(
+                f"SELECT entry_id, MAX(seq) AS revision FROM entry_events "
+                f"WHERE entry_id IN ({placeholders}) GROUP BY entry_id",
+                entry_ids,
+            ).fetchall()
+        }
+        reversals = {
+            str(r["reverses_entry_id"]): str(r["id"])
+            for r in conn.execute(
+                f"SELECT id, reverses_entry_id FROM entries "
+                f"WHERE deleted = 0 AND reverses_entry_id IN ({placeholders})",
+                entry_ids,
+            ).fetchall()
+        }
 
         out: list[EntryRecord] = []
         for row in rows:
@@ -782,7 +810,11 @@ class LedgerStore:
                     ),
                     fx_pair_id=str(row["fx_pair_id"]) if row["fx_pair_id"] is not None else None,
                     shares=shares_by_entry.get(eid, []),
-                    attachments=atts_by_entry.get(eid, []),
+                    loan=bool(row["loan"]),
+                    evidence_url=str(row["evidence_url"]),
+                    reverses_entry_id=row["reverses_entry_id"],
+                    reversed_by_entry_id=reversals.get(eid),
+                    revision=revisions.get(eid, 0),
                 )
             )
         return out
@@ -790,7 +822,7 @@ class LedgerStore:
     def _all_entries_for_export(self, group_id: str) -> list[EntryRecord]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM entries WHERE group_id = ? ORDER BY date ASC, created_at ASC, id ASC",
+                "SELECT * FROM entries WHERE group_id = ? ORDER BY date ASC, created_at ASC, rowid ASC",
                 (group_id,),
             ).fetchall()
             return self._hydrate_entries(conn, rows)
@@ -803,56 +835,43 @@ class LedgerStore:
                 self.export_dir,
                 group,
                 entries,
-                group.members,
                 exported_at=exported_at,
             )
 
-    def refresh_stale_month_exports(self, *, now: datetime | None = None) -> list[str]:
-        """Re-export any group whose export is missing or from a prior UTC month.
+    def _export_after_commit(self, group_id: str) -> None:
+        """Refresh snapshots for a write that is already durable.
 
-        Produces no writes when a group's export already falls in the current UTC
-        month, avoiding volatile churn while ensuring quiet groups automatically
-        roll over on the 1st of each month.
+        Reporting an export failure as a failed write would invite a retry that records the
+        money twice. The background refresh rewrites the snapshot instead.
         """
-        current = now or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        else:
-            current = current.astimezone(timezone.utc)
-        current_ym = (current.year, current.month)
+        try:
+            self.export_group(group_id)
+        except Exception:
+            logger.exception("export failed after a committed write; group %s will retry", group_id)
 
+    def refresh_stale_exports(self, *, now: datetime | None = None) -> list[str]:
+        """Rewrite the snapshots of any group whose files do not match the ledger.
+
+        Covers failed or missing exports and the month rollover for quiet groups. Snapshots that
+        already match and were written this UTC month are left untouched.
+        """
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         refreshed: list[str] = []
         for group_id in self.list_all_group_ids():
-            group = self.get_group(group_id)
-            if group.export_owner_person_id:
-                probe_path = self.export_dir / group.id / "latest.json"
-            elif group.members:
-                probe_path = self.export_dir / group.id / f"{sorted(group.members)[0]}.json"
-            else:
+            try:
+                with self._write_lock:
+                    group = self.get_group(group_id)
+                    if not group.members and not group.export_owner_person_id:
+                        continue
+                    entries = self._all_entries_for_export(group.id)
+                    if exports_current(self.export_dir, group, entries, now=current):
+                        continue
+                    self.export_group(group.id, exported_at=current)
+            except Exception:
+                # One unwritable group must not hold back the others.
+                logger.exception("export refresh failed for group %s", group_id)
                 continue
-
-            needs_refresh = True
-            if probe_path.is_file():
-                try:
-                    raw = json.loads(probe_path.read_text(encoding="utf-8"))
-                    exported_raw = raw.get("exported_at") if isinstance(raw, dict) else None
-                    if isinstance(exported_raw, str):
-                        cleaned = exported_raw.strip()
-                        if cleaned.endswith("Z"):
-                            cleaned = cleaned[:-1] + "+00:00"
-                        exported_dt = datetime.fromisoformat(cleaned)
-                        if exported_dt.tzinfo is None:
-                            exported_dt = exported_dt.replace(tzinfo=timezone.utc)
-                        else:
-                            exported_dt = exported_dt.astimezone(timezone.utc)
-                        if (exported_dt.year, exported_dt.month) >= current_ym:
-                            needs_refresh = False
-                except (OSError, ValueError, TypeError):
-                    needs_refresh = True
-
-            if needs_refresh:
-                self.export_group(group.id, exported_at=current)
-                refreshed.append(group.id)
+            refreshed.append(group.id)
         return refreshed
 
     def resolve_shares(
@@ -881,6 +900,11 @@ class LedgerStore:
                 raise LedgerError(ErrorCode.INVALID_ARGUMENT, "shares cannot be empty")
             normalized: dict[str, int] = {}
             total = 0
+            if kind != "expense" and paid_by in shares:
+                raise LedgerError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"{kind} shares cannot include the payer; name the other member",
+                )
             for pid, val in shares.items():
                 valid_pid = validate_person_id(pid)
                 if valid_pid not in group.members:
@@ -934,29 +958,30 @@ class LedgerStore:
         date: str,
         currency: str,
         amount_minor: int,
-        kind: EntryKind,
+        kind: WriteKind,
         paid_by: str | None = None,
         shares: dict[str, int] | None = None,
         counterparty: str | None = None,
         description: str = "",
         notes: str = "",
+        evidence_url: str = "",
+        allow_duplicate: bool = False,
     ) -> EntryRecord:
         group, acting_party = self.require_access(group_id, actor_person_id)
         valid_date = validate_date(date)
-        valid_currency = validate_currency(currency)
+        valid_currency = validate_new_currency(currency)
         if not isinstance(amount_minor, int) or isinstance(amount_minor, bool) or amount_minor <= 0:
             raise LedgerError(ErrorCode.INVALID_ARGUMENT, "amount_minor must be a positive integer")
-        if kind not in {"opening", "expense", "settlement"}:
-            raise LedgerError(ErrorCode.INVALID_ARGUMENT, "invalid entry kind")
+        stored_kind, loan = split_kind(kind)
         payer = validate_person_id(paid_by) if paid_by else acting_party
         resolved_shares = self.resolve_shares(
-            group, kind, amount_minor, payer, shares, counterparty=counterparty
+            group, stored_kind, amount_minor, payer, shares, counterparty=counterparty
         )
+        clean_url = validate_evidence_url(evidence_url)
         clean_desc = description.strip()[:500]
         clean_notes = notes.strip()[:2000]
         mu = minor_units_for(valid_currency)
         entry_id = _new_id("ent")
-        event_id = _new_id("evt")
         now = _now_iso()
         event_payload = {
             "date": valid_date,
@@ -966,15 +991,27 @@ class LedgerStore:
             "kind": kind,
             "paid_by": payer,
             "shares": resolved_shares,
+            "description": clean_desc,
+            "notes": clean_notes,
+            "evidence_url": clean_url,
         }
         with self._write_lock:
             with self._write_tx() as conn:
+                if not allow_duplicate:
+                    self._refuse_duplicate(
+                        conn,
+                        group.id,
+                        [(valid_currency, amount_minor, payer, resolved_shares)],
+                        date=valid_date,
+                        kind=stored_kind,
+                    )
                 conn.execute(
                     """
                     INSERT INTO entries (
                         id, group_id, date, currency, minor_units, amount_minor,
-                        kind, paid_by, description, notes, deleted, created_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                        kind, loan, paid_by, description, notes, evidence_url, deleted,
+                        created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (
                         entry_id,
@@ -983,10 +1020,12 @@ class LedgerStore:
                         valid_currency,
                         mu,
                         amount_minor,
-                        kind,
+                        stored_kind,
+                        int(loan),
                         payer,
                         clean_desc,
                         clean_notes,
+                        clean_url,
                         actor_person_id,
                         now,
                         now,
@@ -997,23 +1036,80 @@ class LedgerStore:
                         "INSERT INTO entry_shares (entry_id, person_id, share_minor) VALUES (?, ?, ?)",
                         (entry_id, pid, s_minor),
                     )
-                conn.execute(
-                    """
-                    INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, payload_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event_id,
-                        group.id,
-                        entry_id,
-                        "create",
-                        actor_person_id,
-                        json.dumps(event_payload, sort_keys=True),
-                        now,
-                    ),
+                self._append_event(
+                    conn, group.id, entry_id, "create", actor_person_id, event_payload, now
                 )
-            self.export_group(group.id)
+            self._export_after_commit(group.id)
         return self.get_entry(group.id, entry_id, actor_person_id)
+
+    @staticmethod
+    def _append_event(
+        conn: sqlite3.Connection,
+        group_id: str,
+        entry_id: str,
+        action: str,
+        actor_person_id: str,
+        payload: dict[str, Any],
+        now: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, "
+            "payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                _new_id("evt"),
+                group_id,
+                entry_id,
+                action,
+                actor_person_id,
+                json.dumps(payload, sort_keys=True),
+                now,
+            ),
+        )
+
+    def _refuse_duplicate(
+        self,
+        conn: sqlite3.Connection,
+        group_id: str,
+        legs: list[tuple[str, int, str, dict[str, int]]],
+        *,
+        date: str,
+        kind: str,
+    ) -> None:
+        """Refuse a write whose money already exists as an active entry (or conversion pair).
+
+        Runs inside the write transaction, so a retry or double submit cannot slip past. The
+        description is ignored: a retried call may word it differently.
+        """
+        # A conversion matches only a whole pair; a single entry matches either leg of one too.
+        pair_filter = "AND fx_pair_id IS NOT NULL" if len(legs) > 1 else ""
+        matches: list[dict[str, str]] = []
+        for currency, amount_minor, payer, shares in legs:
+            wanted = {pid: val for pid, val in shares.items() if val}
+            rows = conn.execute(
+                f"""
+                SELECT id, fx_pair_id FROM entries
+                WHERE group_id = ? AND deleted = 0 AND date = ? AND kind = ? AND currency = ?
+                  AND amount_minor = ? AND paid_by = ? {pair_filter}
+                ORDER BY rowid
+                """,
+                (group_id, date, kind, currency, amount_minor, payer),
+            ).fetchall()
+            found: dict[str, str] = {}
+            for row in rows:
+                stored = conn.execute(
+                    "SELECT person_id, share_minor FROM entry_shares "
+                    "WHERE entry_id = ? AND share_minor > 0",
+                    (row["id"],),
+                ).fetchall()
+                if {str(r["person_id"]): int(r["share_minor"]) for r in stored} == wanted:
+                    found.setdefault(str(row["fx_pair_id"] or ""), str(row["id"]))
+            matches.append(found)
+        if len(legs) == 1:
+            for entry_id in matches[0].values():
+                raise PossibleDuplicate(entry_id)
+        for pair_id, entry_id in matches[0].items():
+            if all(pair_id in found for found in matches[1:]):
+                raise PossibleDuplicate(entry_id)
 
     def _target_entry_ids(
         self, conn: sqlite3.Connection, group_id: str, entry_id: str, fx_pair_id: str | None
@@ -1041,13 +1137,20 @@ class LedgerStore:
         with self._write_lock:
             with self._write_tx() as conn:
                 row = conn.execute(
-                    "SELECT deleted, fx_pair_id FROM entries WHERE id = ? AND group_id = ?",
+                    "SELECT deleted, fx_pair_id, created_by FROM entries "
+                    "WHERE id = ? AND group_id = ?",
                     (entry_id, group.id),
                 ).fetchone()
                 if row is None:
                     raise LedgerError(ErrorCode.NOT_FOUND, "entry not found")
                 if bool(row["deleted"]):
                     raise LedgerError(ErrorCode.CONFLICT, "entry is already deleted")
+                if not clean_reason and str(row["created_by"]) != actor_person_id:
+                    raise LedgerError(
+                        ErrorCode.INVALID_ARGUMENT,
+                        "a reason is required to delete an entry someone else recorded",
+                    )
+                self._refuse_if_reversed(conn, entry_id)
                 fx_pair_id = str(row["fx_pair_id"]) if row["fx_pair_id"] is not None else None
                 target_ids = self._target_entry_ids(conn, group.id, entry_id, fx_pair_id)
                 for tid in target_ids:
@@ -1060,23 +1163,345 @@ class LedgerStore:
                     payload: dict[str, Any] = {"reason": clean_reason}
                     if fx_pair_id:
                         payload["fx_pair_id"] = fx_pair_id
-                    conn.execute(
-                        """
-                        INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, payload_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _new_id("evt"),
-                            group.id,
-                            tid,
-                            "delete",
-                            actor_person_id,
-                            json.dumps(payload, sort_keys=True),
-                            now,
-                        ),
-                    )
-            self.export_group(group.id)
+                    self._append_event(conn, group.id, tid, "delete", actor_person_id, payload, now)
+            self._export_after_commit(group.id)
         return self.get_entry(group.id, entry_id, actor_person_id)
+
+    @staticmethod
+    def _refuse_if_reversed(conn: sqlite3.Connection, entry_id: str) -> None:
+        row = conn.execute(
+            "SELECT id FROM entries WHERE reverses_entry_id = ? AND deleted = 0", (entry_id,)
+        ).fetchone()
+        if row is not None:
+            raise LedgerError(
+                ErrorCode.CONFLICT, f"entry is reversed by {row['id']}; delete that reversal first"
+            )
+
+    @staticmethod
+    def _refuse_if_changed(entry: EntryRecord, expected_revision: int | None) -> None:
+        if expected_revision is not None and expected_revision != entry.revision:
+            raise LedgerError(
+                ErrorCode.CONFLICT,
+                "someone changed this entry after you opened it; review it and try again",
+            )
+
+    def _require_reversible(
+        self, conn: sqlite3.Connection, group_id: str, entry_id: str
+    ) -> sqlite3.Row:
+        row = conn.execute(
+            "SELECT * FROM entries WHERE id = ? AND group_id = ?", (entry_id, group_id)
+        ).fetchone()
+        if row is None:
+            raise LedgerError(ErrorCode.NOT_FOUND, "entry not found")
+        if bool(row["deleted"]):
+            raise LedgerError(ErrorCode.CONFLICT, "the original entry is deleted")
+        if row["reverses_entry_id"] is not None:
+            raise LedgerError(ErrorCode.CONFLICT, "entry is itself a reversal; delete it instead")
+        if row["fx_pair_id"] is not None:
+            raise LedgerError(ErrorCode.CONFLICT, "delete a currency conversion instead")
+        self._refuse_if_reversed(conn, entry_id)
+        return row
+
+    def _require_matching_original(
+        self, conn: sqlite3.Connection, group_id: str, reversal_id: str
+    ) -> None:
+        """Refuse to restore a reversal that no longer cancels exactly what the original owes."""
+        row = conn.execute("SELECT * FROM entries WHERE id = ?", (reversal_id,)).fetchone()
+        reversal = self._hydrate_entries(conn, [row])[0]
+        original = self._hydrate_entries(
+            conn, [self._require_reversible(conn, group_id, str(reversal.reverses_entry_id))]
+        )[0]
+        cancels = {s.person_id: s.share_minor for s in reversal.shares}
+        try:
+            debtor, amount_minor = reversal_terms(original)
+        except LedgerError:
+            debtor, amount_minor = "", 0
+        if (
+            (reversal.paid_by, reversal.currency) != (debtor, original.currency)
+            or cancels != {original.paid_by: amount_minor}
+            or reversal.date < original.date
+        ):
+            raise LedgerError(
+                ErrorCode.CONFLICT,
+                "the original entry changed after this reversal was deleted; reverse it again",
+            )
+
+    def reverse_entry(
+        self,
+        group_id: str,
+        entry_id: str,
+        actor_person_id: str,
+        *,
+        date: str,
+        reason: str,
+        expected_revision: int | None = None,
+        dry_run: bool = False,
+    ) -> EntryRecord:
+        """Cancel an entry from date onwards, keeping what was owed before then.
+
+        Returns the new reversal. dry_run validates and returns the original instead.
+        """
+        group = self.require_member(group_id, actor_person_id)
+        valid_date = validate_date(date)
+        clean_reason = reason.strip()[:2000]
+        if not clean_reason:
+            raise LedgerError(ErrorCode.INVALID_ARGUMENT, "a reason is required to reverse")
+        now = _now_iso()
+        reversal_id = _new_id("ent")
+        with self._write_lock:
+            with self._write_tx() as conn:
+                original = self._hydrate_entries(
+                    conn, [self._require_reversible(conn, group.id, entry_id)]
+                )[0]
+                self._refuse_if_changed(original, expected_revision)
+                debtor, amount_minor = reversal_terms(original)
+                if valid_date < original.date:
+                    raise LedgerError(
+                        ErrorCode.INVALID_ARGUMENT, "a reversal cannot predate the original entry"
+                    )
+                if dry_run:
+                    return original
+                payload = {
+                    "date": valid_date,
+                    "currency": original.currency,
+                    "minor_units": original.minor_units,
+                    "amount_minor": amount_minor,
+                    "kind": "settlement",
+                    "paid_by": debtor,
+                    "shares": {original.paid_by: amount_minor},
+                    "description": f"Cancelled: {original.description or original.kind_label}"[
+                        :500
+                    ],
+                    "notes": clean_reason,
+                    "reverses_entry_id": original.id,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO entries (
+                        id, group_id, date, currency, minor_units, amount_minor, kind, paid_by,
+                        description, notes, deleted, created_by, created_at, updated_at,
+                        reverses_entry_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'settlement', ?, ?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        reversal_id,
+                        group.id,
+                        valid_date,
+                        original.currency,
+                        original.minor_units,
+                        amount_minor,
+                        debtor,
+                        payload["description"],
+                        clean_reason,
+                        actor_person_id,
+                        now,
+                        now,
+                        original.id,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO entry_shares (entry_id, person_id, share_minor) VALUES (?, ?, ?)",
+                    (reversal_id, original.paid_by, amount_minor),
+                )
+                self._append_event(
+                    conn, group.id, reversal_id, "create", actor_person_id, payload, now
+                )
+                self._append_event(
+                    conn,
+                    group.id,
+                    original.id,
+                    "reverse",
+                    actor_person_id,
+                    {"reason": clean_reason, "reversal_entry_id": reversal_id},
+                    now,
+                )
+            self._export_after_commit(group.id)
+        return self.get_entry(group.id, reversal_id, actor_person_id)
+
+    def edit_entry(
+        self,
+        group_id: str,
+        entry_id: str,
+        actor_person_id: str,
+        *,
+        date: str | None = None,
+        currency: str | None = None,
+        amount_minor: int | None = None,
+        kind: WriteKind | None = None,
+        paid_by: str | None = None,
+        shares: dict[str, int] | None = None,
+        counterparty: str | None = None,
+        description: str | None = None,
+        notes: str | None = None,
+        evidence_url: str | None = None,
+        reason: str = "",
+        expected_revision: int | None = None,
+        dry_run: bool = False,
+    ) -> tuple[EntryRecord, dict[str, dict[str, Any]]]:
+        """Correct an entry in place. Omitted fields keep their value.
+
+        Returns the entry and {field: {"before", "after"}}. The event keeps both values, so the
+        history always shows what the entry said before. dry_run validates without writing.
+        """
+        group = self.require_member(group_id, actor_person_id)
+        clean_reason = reason.strip()[:280]
+        now = _now_iso()
+        with self._write_lock:
+            with self._write_tx() as conn:
+                row = conn.execute(
+                    "SELECT * FROM entries WHERE id = ? AND group_id = ?", (entry_id, group.id)
+                ).fetchone()
+                if row is None:
+                    raise LedgerError(ErrorCode.NOT_FOUND, "entry not found")
+                entry = self._hydrate_entries(conn, [row])[0]
+                if entry.deleted:
+                    raise LedgerError(ErrorCode.CONFLICT, "restore the entry before editing it")
+                self._refuse_if_changed(entry, expected_revision)
+                before = entry.editable_fields()
+                after = dict(before)
+                if description is not None:
+                    after["description"] = description.strip()[:500]
+                if notes is not None:
+                    after["notes"] = notes.strip()[:2000]
+                if evidence_url is not None:
+                    after["evidence_url"] = validate_evidence_url(evidence_url)
+                if date is not None and date != entry.date:
+                    after["date"] = validate_date(date)
+                if currency is not None and currency.strip().upper() != entry.currency:
+                    after["currency"] = validate_new_currency(currency)
+                if kind is not None:
+                    split_kind(kind)
+                    after["kind"] = kind
+                if paid_by is not None:
+                    after["paid_by"] = validate_person_id(paid_by)
+                if amount_minor is not None:
+                    if (
+                        not isinstance(amount_minor, int)
+                        or isinstance(amount_minor, bool)
+                        or amount_minor <= 0
+                    ):
+                        raise LedgerError(
+                            ErrorCode.INVALID_ARGUMENT, "amount_minor must be a positive integer"
+                        )
+                    after["amount_minor"] = amount_minor
+                after["shares"] = self._edited_shares(group, entry, after, shares, counterparty)
+
+                changes = {
+                    field: {"before": before[field], "after": after[field]}
+                    for field in before
+                    if before[field] != after[field]
+                }
+                if not changes:
+                    return (entry, {})
+                linked = bool(entry.fx_pair_id or entry.reverses_entry_id)
+                if entry.reversed_by_entry_id or linked:
+                    locked = set(changes) - {"description", "evidence_url"}
+                    if not entry.fx_pair_id:
+                        locked -= {"notes"}
+                    if locked:
+                        raise LedgerError(
+                            ErrorCode.CONFLICT,
+                            "the money of a conversion, a reversal or a reversed entry cannot "
+                            "change; delete the linked entry first",
+                        )
+                if (
+                    set(changes) & MONEY_FIELDS
+                    and not clean_reason
+                    and entry.created_by != actor_person_id
+                ):
+                    raise LedgerError(
+                        ErrorCode.INVALID_ARGUMENT,
+                        "a reason is required to change the money of an entry someone else recorded",
+                    )
+                if dry_run:
+                    return (entry, changes)
+
+                stored_kind, loan = split_kind(after["kind"])
+                target_ids = self._target_entry_ids(conn, group.id, entry_id, entry.fx_pair_id)
+                for tid in target_ids:
+                    leg_before, leg_after = before, after
+                    if tid != entry_id:
+                        # The other leg keeps its own money; only the shared text changes.
+                        leg_row = conn.execute(
+                            "SELECT * FROM entries WHERE id = ?", (tid,)
+                        ).fetchone()
+                        leg_before = self._hydrate_entries(conn, [leg_row])[0].editable_fields()
+                        leg_after = {**leg_before, **{f: after[f] for f in changes}}
+                    if entry.fx_pair_id:
+                        conn.execute(
+                            "UPDATE entries SET description = ?, evidence_url = ?, updated_at = ? "
+                            "WHERE id = ?",
+                            (after["description"], after["evidence_url"], now, tid),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE entries SET date = ?, currency = ?, minor_units = ?,
+                                amount_minor = ?, kind = ?, loan = ?, paid_by = ?,
+                                description = ?, notes = ?, evidence_url = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                after["date"],
+                                after["currency"],
+                                minor_units_for(after["currency"]),
+                                after["amount_minor"],
+                                stored_kind,
+                                int(loan),
+                                after["paid_by"],
+                                after["description"],
+                                after["notes"],
+                                after["evidence_url"],
+                                now,
+                                tid,
+                            ),
+                        )
+                    payload: dict[str, Any] = {
+                        "before": leg_before,
+                        "after": leg_after,
+                        "reason": clean_reason,
+                    }
+                    if entry.fx_pair_id:
+                        payload["fx_pair_id"] = entry.fx_pair_id
+                    self._append_event(conn, group.id, tid, "edit", actor_person_id, payload, now)
+                if "shares" in changes:
+                    conn.execute("DELETE FROM entry_shares WHERE entry_id = ?", (entry_id,))
+                    conn.executemany(
+                        "INSERT INTO entry_shares (entry_id, person_id, share_minor) "
+                        "VALUES (?, ?, ?)",
+                        [(entry_id, pid, val) for pid, val in sorted(after["shares"].items())],
+                    )
+            self._export_after_commit(group.id)
+        return (self.get_entry(group.id, entry_id, actor_person_id), changes)
+
+    def _edited_shares(
+        self,
+        group: GroupRecord,
+        entry: EntryRecord,
+        after: dict[str, Any],
+        shares: dict[str, int] | None,
+        counterparty: str | None,
+    ) -> dict[str, int]:
+        """Resolve shares for an edit, never guessing a new split of a custom one."""
+        kind, _ = split_kind(after["kind"])
+        amount, payer = after["amount_minor"], after["paid_by"]
+        current = {s.person_id: s.share_minor for s in entry.shares}
+        if shares is not None or counterparty is not None:
+            return self.resolve_shares(group, kind, amount, payer, shares, counterparty)
+        if (amount, payer, kind) == (entry.amount_minor, entry.paid_by, entry.kind):
+            return current
+        owing = [pid for pid, val in current.items() if val]
+        if len(owing) == 1 and owing[0] != payer:
+            return self.resolve_shares(group, kind, amount, payer, {owing[0]: amount})
+        was_equal = entry.kind == "expense" and current == self.resolve_shares(
+            group, "expense", entry.amount_minor, entry.paid_by, None
+        )
+        transfer = "expense" not in (entry.kind, kind)
+        if (kind == "expense" and was_equal) or (transfer and len(group.members) == 2):
+            return self.resolve_shares(group, kind, amount, payer, None)
+        raise LedgerError(
+            ErrorCode.INVALID_ARGUMENT, "state the new shares; the current split cannot be adapted"
+        )
 
     def undo_delete_entry(
         self,
@@ -1089,13 +1514,16 @@ class LedgerStore:
         with self._write_lock:
             with self._write_tx() as conn:
                 row = conn.execute(
-                    "SELECT deleted, fx_pair_id FROM entries WHERE id = ? AND group_id = ?",
+                    "SELECT deleted, fx_pair_id, reverses_entry_id FROM entries "
+                    "WHERE id = ? AND group_id = ?",
                     (entry_id, group.id),
                 ).fetchone()
                 if row is None:
                     raise LedgerError(ErrorCode.NOT_FOUND, "entry not found")
                 if not bool(row["deleted"]):
                     raise LedgerError(ErrorCode.CONFLICT, "entry is not deleted")
+                if row["reverses_entry_id"] is not None:
+                    self._require_matching_original(conn, group.id, entry_id)
                 fx_pair_id = str(row["fx_pair_id"]) if row["fx_pair_id"] is not None else None
                 target_ids = self._target_entry_ids(conn, group.id, entry_id, fx_pair_id)
                 for tid in target_ids:
@@ -1108,22 +1536,10 @@ class LedgerStore:
                     payload: dict[str, Any] = {}
                     if fx_pair_id:
                         payload["fx_pair_id"] = fx_pair_id
-                    conn.execute(
-                        """
-                        INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, payload_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _new_id("evt"),
-                            group.id,
-                            tid,
-                            "undo_delete",
-                            actor_person_id,
-                            json.dumps(payload, sort_keys=True),
-                            now,
-                        ),
+                    self._append_event(
+                        conn, group.id, tid, "undo_delete", actor_person_id, payload, now
                     )
-            self.export_group(group.id)
+            self._export_after_commit(group.id)
         return self.get_entry(group.id, entry_id, actor_person_id)
 
     def flag_entry(
@@ -1169,21 +1585,7 @@ class LedgerStore:
                     payload: dict[str, Any] = {"reason": clean_reason}
                     if fx_pair_id:
                         payload["fx_pair_id"] = fx_pair_id
-                    conn.execute(
-                        """
-                        INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, payload_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _new_id("evt"),
-                            group.id,
-                            tid,
-                            "flag",
-                            actor_person_id,
-                            json.dumps(payload, sort_keys=True),
-                            now,
-                        ),
-                    )
+                    self._append_event(conn, group.id, tid, "flag", actor_person_id, payload, now)
         return self.get_entry(group.id, entry_id, actor_person_id)
 
     def resolve_flag(
@@ -1228,22 +1630,120 @@ class LedgerStore:
                     payload: dict[str, Any] = {"resolution": clean_resolution}
                     if fx_pair_id:
                         payload["fx_pair_id"] = fx_pair_id
-                    conn.execute(
-                        """
-                        INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, payload_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _new_id("evt"),
-                            group.id,
-                            tid,
-                            "resolve_flag",
-                            actor_person_id,
-                            json.dumps(payload, sort_keys=True),
-                            now,
-                        ),
+                    self._append_event(
+                        conn, group.id, tid, "resolve_flag", actor_person_id, payload, now
                     )
         return self.get_entry(group.id, entry_id, actor_person_id)
+
+    def _resolve_conversion_parties(
+        self,
+        group: GroupRecord,
+        actor_person_id: str,
+        from_currency: str,
+        *,
+        paid_by_from: str | None = None,
+        counterparty: str | None = None,
+    ) -> tuple[str, str]:
+        """Return (debtor, creditor) of the source balance, inferring what two people make clear."""
+        debtor = validate_person_id(paid_by_from) if paid_by_from else None
+        creditor = validate_person_id(counterparty) if counterparty else None
+        for label, person in (("paid_by_from", debtor), ("counterparty", creditor)):
+            if person is not None and person not in group.members:
+                raise LedgerError(ErrorCode.INVALID_ARGUMENT, f"{label} must be a group member")
+        if (debtor is None or creditor is None) and len(group.members) != 2:
+            raise LedgerError(
+                ErrorCode.INVALID_ARGUMENT,
+                "paid_by_from and counterparty are required for groups with != 2 members",
+            )
+        if debtor is None and creditor is None:
+            data = self.get_balances(group.id, actor_person_id)
+            balance = data["balances"].get(from_currency, 0)
+            if balance == 0:
+                raise LedgerError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"cannot infer conversion direction with zero {from_currency} balance",
+                )
+            if balance > 0:
+                creditor = str(data["acting_as"])
+            else:
+                debtor = str(data["acting_as"])
+        if debtor is None:
+            debtor = next(m for m in group.members if m != creditor)
+        if creditor is None:
+            creditor = next(m for m in group.members if m != debtor)
+        if debtor == creditor:
+            raise LedgerError(
+                ErrorCode.INVALID_ARGUMENT, "debtor and creditor must be different members"
+            )
+        return (debtor, creditor)
+
+    def _conversion_parties(
+        self,
+        conn: sqlite3.Connection,
+        group: GroupRecord,
+        actor_person_id: str,
+        date: str,
+        source: tuple[str, int],
+        target: tuple[str, int],
+        *,
+        paid_by_from: str | None,
+        counterparty: str | None,
+        allow_duplicate: bool,
+    ) -> tuple[str, str]:
+        """Return (debtor, creditor), refusing a conversion that is already recorded.
+
+        The first call changes the balance an omitted direction is inferred from, so a retry may
+        infer the opposite one. Without named people, look for the conversion both ways first.
+        """
+
+        def refuse_repeat(debtor: str, creditor: str) -> None:
+            if not allow_duplicate:
+                legs = [
+                    (source[0], source[1], debtor, {creditor: source[1]}),
+                    (target[0], target[1], creditor, {debtor: target[1]}),
+                ]
+                self._refuse_duplicate(conn, group.id, legs, date=date, kind="settlement")
+
+        if not paid_by_from and not counterparty and len(group.members) == 2:
+            first, second = group.members
+            refuse_repeat(first, second)
+            refuse_repeat(second, first)
+        debtor, creditor = self._resolve_conversion_parties(
+            group,
+            actor_person_id,
+            source[0],
+            paid_by_from=paid_by_from,
+            counterparty=counterparty,
+        )
+        refuse_repeat(debtor, creditor)
+        return (debtor, creditor)
+
+    def preview_conversion(
+        self,
+        group_id: str,
+        actor_person_id: str,
+        *,
+        date: str,
+        source: tuple[str, int],
+        target: tuple[str, int],
+        paid_by_from: str | None = None,
+        counterparty: str | None = None,
+        allow_duplicate: bool = False,
+    ) -> tuple[str, str]:
+        """Return the (debtor, creditor) a conversion would use, without writing."""
+        group = self.require_member(group_id, actor_person_id)
+        with self._connect() as conn:
+            return self._conversion_parties(
+                conn,
+                group,
+                actor_person_id,
+                date,
+                source,
+                target,
+                paid_by_from=paid_by_from,
+                counterparty=counterparty,
+                allow_duplicate=allow_duplicate,
+            )
 
     def convert_balance(
         self,
@@ -1259,11 +1759,12 @@ class LedgerStore:
         counterparty: str | None = None,
         paid_by_from: str | None = None,
         description: str = "",
+        allow_duplicate: bool = False,
     ) -> tuple[EntryRecord, EntryRecord]:
-        group, acting_party = self.require_access(group_id, actor_person_id)
+        group = self.require_member(group_id, actor_person_id)
         valid_date = validate_date(date)
-        src_cur = validate_currency(from_currency)
-        dst_cur = validate_currency(to_currency)
+        src_cur = validate_new_currency(from_currency)
+        dst_cur = validate_new_currency(to_currency)
         if src_cur == dst_cur:
             raise LedgerError(
                 ErrorCode.INVALID_ARGUMENT, "from_currency and to_currency must differ"
@@ -1277,77 +1778,9 @@ class LedgerStore:
                 ErrorCode.INVALID_ARGUMENT, "from_amount_minor must be a positive integer"
             )
 
-        if to_amount_minor is not None:
-            if (
-                not isinstance(to_amount_minor, int)
-                or isinstance(to_amount_minor, bool)
-                or to_amount_minor <= 0
-            ):
-                raise LedgerError(
-                    ErrorCode.INVALID_ARGUMENT, "to_amount_minor must be a positive integer"
-                )
-            if rate is not None and (not isinstance(rate, str) or rate.strip() != ""):
-                dec_rate = parse_fx_rate(rate)
-            else:
-                dec_rate = derive_fx_rate(from_amount_minor, src_cur, to_amount_minor, dst_cur)
-            resolved_to_minor = to_amount_minor
-        else:
-            if rate is None:
-                raise LedgerError(ErrorCode.INVALID_ARGUMENT, "rate or to_amount_minor is required")
-            dec_rate = parse_fx_rate(rate)
-            resolved_to_minor = convert_minor_amount(from_amount_minor, src_cur, dst_cur, dec_rate)
-            if resolved_to_minor <= 0:
-                raise LedgerError(
-                    ErrorCode.INVALID_ARGUMENT, "converted target amount must be positive"
-                )
-
-        # Resolve debtor (paid_by_from) and creditor (counterparty)
-        norm_debtor = validate_person_id(paid_by_from) if paid_by_from else None
-        norm_creditor = validate_person_id(counterparty) if counterparty else None
-
-        if norm_debtor is not None and norm_creditor is not None:
-            if norm_debtor not in group.members or norm_creditor not in group.members:
-                raise LedgerError(
-                    ErrorCode.INVALID_ARGUMENT, "conversion participants must be group members"
-                )
-            if norm_debtor == norm_creditor:
-                raise LedgerError(
-                    ErrorCode.INVALID_ARGUMENT, "debtor and creditor must be different members"
-                )
-            debtor, creditor = norm_debtor, norm_creditor
-        elif len(group.members) == 2:
-            other = [m for m in group.members if m != acting_party][0]
-            if norm_debtor is not None:
-                if norm_debtor not in group.members:
-                    raise LedgerError(
-                        ErrorCode.INVALID_ARGUMENT, "paid_by_from must be a group member"
-                    )
-                debtor = norm_debtor
-                creditor = [m for m in group.members if m != debtor][0]
-            elif norm_creditor is not None:
-                if norm_creditor not in group.members:
-                    raise LedgerError(
-                        ErrorCode.INVALID_ARGUMENT, "counterparty must be a group member"
-                    )
-                creditor = norm_creditor
-                debtor = [m for m in group.members if m != creditor][0]
-            else:
-                bal = self.get_balances(group.id, actor_person_id)["balances"].get(src_cur, 0)
-                if bal > 0:
-                    debtor, creditor = other, acting_party
-                elif bal < 0:
-                    debtor, creditor = acting_party, other
-                else:
-                    raise LedgerError(
-                        ErrorCode.INVALID_ARGUMENT,
-                        f"cannot infer conversion direction with zero {src_cur} balance",
-                    )
-        else:
-            raise LedgerError(
-                ErrorCode.INVALID_ARGUMENT,
-                "paid_by_from and counterparty are required for groups with != 2 members",
-            )
-
+        resolved_to_minor, dec_rate = resolve_conversion(
+            from_amount_minor, src_cur, dst_cur, rate=rate, to_amount_minor=to_amount_minor
+        )
         src_mu = minor_units_for(src_cur)
         dst_mu = minor_units_for(dst_cur)
         rate_str = format_fx_rate(dec_rate)
@@ -1363,12 +1796,23 @@ class LedgerStore:
         leg2_id = _new_id("ent")
         now = _now_iso()
 
-        legs = (
-            (leg1_id, src_cur, src_mu, from_amount_minor, debtor, creditor),
-            (leg2_id, dst_cur, dst_mu, resolved_to_minor, creditor, debtor),
-        )
         with self._write_lock:
             with self._write_tx() as conn:
+                debtor, creditor = self._conversion_parties(
+                    conn,
+                    group,
+                    actor_person_id,
+                    valid_date,
+                    (src_cur, from_amount_minor),
+                    (dst_cur, resolved_to_minor),
+                    paid_by_from=paid_by_from,
+                    counterparty=counterparty,
+                    allow_duplicate=allow_duplicate,
+                )
+                legs = (
+                    (leg1_id, src_cur, src_mu, from_amount_minor, debtor, creditor),
+                    (leg2_id, dst_cur, dst_mu, resolved_to_minor, creditor, debtor),
+                )
                 for leg_id, cur, mu, amt_minor, payer, recipient in legs:
                     conn.execute(
                         """
@@ -1409,22 +1853,10 @@ class LedgerStore:
                         "fx_pair_id": fx_pair_id,
                         "rate": rate_str,
                     }
-                    conn.execute(
-                        """
-                        INSERT INTO entry_events (event_id, group_id, entry_id, action, actor_person_id, payload_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _new_id("evt"),
-                            group.id,
-                            leg_id,
-                            "create",
-                            actor_person_id,
-                            json.dumps(event_payload, sort_keys=True),
-                            now,
-                        ),
+                    self._append_event(
+                        conn, group.id, leg_id, "create", actor_person_id, event_payload, now
                     )
-            self.export_group(group.id)
+            self._export_after_commit(group.id)
         return (
             self.get_entry(group.id, leg1_id, actor_person_id),
             self.get_entry(group.id, leg2_id, actor_person_id),
@@ -1470,17 +1902,25 @@ class LedgerStore:
         except Exception as exc:
             raise LedgerError(ErrorCode.INVALID_CURSOR, "invalid pagination cursor") from exc
 
-    def list_entries(
+    def search_entries(
         self,
         group_id: str,
         actor_person_id: str,
         *,
         include_deleted: bool = False,
+        flagged: bool = False,
         currency: str | None = None,
-        kind: EntryKind | None = None,
+        kind: WriteKind | None = None,
+        query: str = "",
         limit: int = 25,
-        cursor: str | None = None,
-    ) -> tuple[list[EntryRecord], str | None]:
+        offset: int = 0,
+        whole_conversions: bool = False,
+    ) -> tuple[list[EntryRecord], int]:
+        """Return one newest-first page and the total number of matches.
+
+        whole_conversions counts a conversion as one match and always returns both of its legs,
+        source first, so a page boundary or currency filter cannot show half of one.
+        """
         group = self.require_member(group_id, actor_person_id)
         if limit < 1 or limit > 100:
             raise LedgerError(ErrorCode.INVALID_ARGUMENT, "limit must be between 1 and 100")
@@ -1488,41 +1928,117 @@ class LedgerStore:
         params: list[Any] = [group.id]
         if not include_deleted:
             clauses.append("deleted = 0")
-        norm_currency: str | None = None
+        if flagged:
+            clauses.append("flag_status = 'open'")
         if currency is not None:
-            norm_currency = validate_currency(currency)
-            clauses.append("currency = ?")
-            params.append(norm_currency)
+            code = validate_currency(currency)
+            clauses.append("(currency = ?" + (_EITHER_LEG if whole_conversions else "") + ")")
+            params += [code] * (2 if whole_conversions else 1)
+        if whole_conversions:
+            clauses.append(_FIRST_LEG_ONLY)
         if kind is not None:
-            if kind not in {"opening", "expense", "settlement"}:
-                raise LedgerError(ErrorCode.INVALID_ARGUMENT, "invalid entry kind")
-            clauses.append("kind = ?")
-            params.append(kind)
-
-        scope = {
-            "actor": actor_person_id,
-            "group": group.id,
-            "del": include_deleted,
-            "cur": norm_currency,
-            "kind": kind,
-        }
-        offset = self._verify_cursor(cursor, scope) if cursor else 0
+            stored_kind, loan = split_kind(kind)
+            clauses.append("kind = ? AND loan = ?")
+            params += [stored_kind, int(loan)]
+        for word in query.split()[:10]:
+            clauses.append(
+                "(casefold(description) LIKE ? ESCAPE '\\' OR casefold(notes) LIKE ? ESCAPE '\\')"
+            )
+            escaped = re.sub(r"([\\%_])", r"\\\1", word.casefold())
+            params += [f"%{escaped}%"] * 2
         where = " AND ".join(clauses)
         with self._connect() as conn:
+            conn.create_function("casefold", 1, str.casefold, deterministic=True)
+            total = int(
+                conn.execute(f"SELECT COUNT(*) FROM entries WHERE {where}", params).fetchone()[0]
+            )
             rows = conn.execute(
                 f"""
                 SELECT * FROM entries
                 WHERE {where}
-                ORDER BY date DESC, created_at DESC, id DESC
+                ORDER BY date DESC, created_at DESC, rowid DESC
                 LIMIT ? OFFSET ?
                 """,
-                [*params, limit + 1, offset],
+                [*params, limit, offset],
             ).fetchall()
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
-            entries = self._hydrate_entries(conn, page_rows)
-        next_cursor = self._sign_cursor(scope, offset + limit) if has_more else None
-        return (entries, next_cursor)
+            if whole_conversions:
+                rows = [
+                    leg
+                    for row in rows
+                    for leg in (
+                        [row]
+                        if row["fx_pair_id"] is None
+                        else conn.execute(
+                            "SELECT * FROM entries WHERE fx_pair_id = ? ORDER BY rowid",
+                            (row["fx_pair_id"],),
+                        ).fetchall()
+                    )
+                ]
+            return (self._hydrate_entries(conn, rows), total)
+
+    def list_entries(
+        self,
+        group_id: str,
+        actor_person_id: str,
+        *,
+        include_deleted: bool = False,
+        currency: str | None = None,
+        kind: WriteKind | None = None,
+        query: str = "",
+        limit: int = 25,
+        cursor: str | None = None,
+    ) -> tuple[list[EntryRecord], str | None]:
+        scope = {
+            "actor": actor_person_id,
+            "group": group_id,
+            "del": include_deleted,
+            "cur": validate_currency(currency) if currency is not None else None,
+            "kind": kind,
+            "q": query,
+        }
+        offset = self._verify_cursor(cursor, scope) if cursor else 0
+        entries, total = self.search_entries(
+            group_id,
+            actor_person_id,
+            include_deleted=include_deleted,
+            currency=currency,
+            kind=kind,
+            query=query,
+            limit=limit,
+            offset=offset,
+        )
+        more = offset + limit < total
+        return (entries, self._sign_cursor(scope, offset + limit) if more else None)
+
+    def statement(self, group_id: str, actor_person_id: str) -> list[EntryRecord]:
+        """Return every active entry, oldest first."""
+        group = self.require_member(group_id, actor_person_id)
+        return [e for e in self._all_entries_for_export(group.id) if not e.deleted]
+
+    def conversion_legs(
+        self, group_id: str, fx_pair_id: str, actor_person_id: str
+    ) -> list[EntryRecord]:
+        """Return both legs of a conversion, source first."""
+        group = self.require_member(group_id, actor_person_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM entries WHERE group_id = ? AND fx_pair_id = ? ORDER BY rowid",
+                (group.id, fx_pair_id),
+            ).fetchall()
+            return self._hydrate_entries(conn, rows)
+
+    def running_balances(self, group_id: str, actor_person_id: str) -> dict[str, int]:
+        """Return the caller's balance in each entry's currency right after that entry."""
+        group, acting_party = self.require_access(group_id, actor_person_id)
+        totals: dict[str, int] = {}
+        after: dict[str, int] = {}
+        for entry in self._all_entries_for_export(group.id):
+            if not entry.deleted:
+                totals[entry.currency] = totals.get(entry.currency, 0) + entry.delta_for(
+                    acting_party
+                )
+                after[entry.id] = totals[entry.currency]
+        return after
 
     def get_balances(self, group_id: str, actor_person_id: str) -> dict[str, Any]:
         group, acting_party = self.require_access(group_id, actor_person_id)
@@ -1581,86 +2097,6 @@ class LedgerStore:
             )
             for r in rows
         ]
-
-    # -- Attachments --
-
-    def add_attachment(
-        self,
-        group_id: str,
-        entry_id: str,
-        actor_person_id: str,
-        *,
-        data: bytes,
-        original_filename: str,
-    ) -> AttachmentRecord:
-        entry = self.get_entry(group_id, entry_id, actor_person_id)
-        relpath, content_type, safe_name, size_bytes, sha256 = save_attachment_bytes(
-            self.attachments_dir, data, original_filename
-        )
-        att_id = _new_id("att")
-        now = _now_iso()
-        with self._write_lock, self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO attachments (
-                    id, group_id, entry_id, original_filename, content_type,
-                    size_bytes, sha256, storage_relpath, uploaded_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    att_id,
-                    entry.group_id,
-                    entry.id,
-                    safe_name,
-                    content_type,
-                    size_bytes,
-                    sha256,
-                    relpath,
-                    actor_person_id,
-                    now,
-                ),
-            )
-        return AttachmentRecord(
-            id=att_id,
-            group_id=entry.group_id,
-            entry_id=entry.id,
-            original_filename=safe_name,
-            content_type=content_type,
-            size_bytes=size_bytes,
-            sha256=sha256,
-            storage_relpath=relpath,
-            uploaded_by=actor_person_id,
-            created_at=now,
-        )
-
-    def get_attachment_with_bytes(
-        self,
-        group_id: str,
-        attachment_id: str,
-        actor_person_id: str,
-    ) -> tuple[AttachmentRecord, bytes]:
-        group = self.require_member(group_id, actor_person_id)
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM attachments WHERE id = ? AND group_id = ?",
-                (attachment_id, group.id),
-            ).fetchone()
-        if row is None:
-            raise LedgerError(ErrorCode.NOT_FOUND, "attachment not found")
-        record = AttachmentRecord(
-            id=str(row["id"]),
-            group_id=str(row["group_id"]),
-            entry_id=str(row["entry_id"]),
-            original_filename=str(row["original_filename"]),
-            content_type=str(row["content_type"]),
-            size_bytes=int(row["size_bytes"]),
-            sha256=str(row["sha256"]),
-            storage_relpath=str(row["storage_relpath"]),
-            uploaded_by=str(row["uploaded_by"]),
-            created_at=str(row["created_at"]),
-        )
-        blob = read_attachment_bytes(self.attachments_dir, record.storage_relpath)
-        return (record, blob)
 
     # -- Notification watermarks & event readers --
 

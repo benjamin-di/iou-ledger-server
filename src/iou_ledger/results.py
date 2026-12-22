@@ -14,8 +14,8 @@ class ErrorCode(StrEnum):
     CONFLICT = "conflict"
     OVER_CAP = "over_cap"
     REQUIRES_REVIEW = "requires_review"
+    POSSIBLE_DUPLICATE = "possible_duplicate"
     INVALID_CURSOR = "invalid_cursor"
-    ATTACHMENT_INVALID = "attachment_invalid"
     INTERNAL_ERROR = "internal_error"
 
 
@@ -32,7 +32,7 @@ _ERROR_SPECS: dict[ErrorCode, tuple[bool, PublicErrorAction, str]] = {
     ErrorCode.INVALID_ARGUMENT: (
         False,
         PublicErrorAction.NONE,
-        "Check the tool arguments (for example: 3-letter ISO-4217 currency, YYYY-MM-DD date, positive integer amount_minor, and shares summing to amount_minor) and retry.",
+        "Correct the argument named in detail and retry.",
     ),
     ErrorCode.UNAUTHORIZED: (
         False,
@@ -42,12 +42,12 @@ _ERROR_SPECS: dict[ErrorCode, tuple[bool, PublicErrorAction, str]] = {
     ErrorCode.FORBIDDEN: (
         False,
         PublicErrorAction.NONE,
-        "You are not a member of this group. Ask an operator to add your person_id to the group roster.",
+        "The caller may not do this. Tell the user what detail says; an operator manages membership and admin rights.",
     ),
     ErrorCode.NOT_FOUND: (
         False,
         PublicErrorAction.NONE,
-        "The requested group, entry, or attachment was not found. Call iou_list_groups or iou_list_entries to verify IDs.",
+        "The requested group or entry was not found. Call iou_list_groups or iou_list_entries to verify IDs.",
     ),
     ErrorCode.CONFLICT: (
         False,
@@ -64,20 +64,20 @@ _ERROR_SPECS: dict[ErrorCode, tuple[bool, PublicErrorAction, str]] = {
         PublicErrorAction.NONE,
         "The entry exceeds the soft review cap. Show the preview to the user and repeat the call with confirmed=true once approved.",
     ),
+    ErrorCode.POSSIBLE_DUPLICATE: (
+        False,
+        PublicErrorAction.NONE,
+        "The same money is already recorded. If this was a retry, stop: the first call worked. If it really happened twice, confirm with the user and repeat with allow_duplicate=true.",
+    ),
     ErrorCode.INVALID_CURSOR: (
         False,
         PublicErrorAction.NONE,
         "The pagination cursor is invalid or bound to a different query. Call iou_list_entries without a cursor to restart.",
     ),
-    ErrorCode.ATTACHMENT_INVALID: (
-        False,
-        PublicErrorAction.NONE,
-        "Upload a valid PDF, PNG, JPEG, or WebP file no larger than 10 MiB.",
-    ),
     ErrorCode.INTERNAL_ERROR: (
         True,
         PublicErrorAction.REPAIR_LOCAL_INFRASTRUCTURE,
-        "The ledger encountered an internal storage error. Retry once; if it persists, inspect server logs.",
+        "The ledger encountered an internal storage error. Read the current entries before retrying; if it persists, inspect server logs.",
     ),
 }
 
@@ -91,7 +91,19 @@ class LedgerError(Exception):
         self.detail = detail
 
     def envelope(self, *, retry_after_seconds: int | None = None) -> dict[str, Any]:
-        return error_envelope(self.code, retry_after_seconds=retry_after_seconds)
+        body = error_envelope(self.code, retry_after_seconds=retry_after_seconds)
+        # Domain details are safe validation text; storage failures stay generic.
+        if self.detail and self.code is not ErrorCode.INTERNAL_ERROR:
+            body["error"]["detail"] = self.detail
+        return body
+
+
+class PossibleDuplicate(LedgerError):
+    """An active entry already records the same money on the same date."""
+
+    def __init__(self, entry_id: str) -> None:
+        super().__init__(ErrorCode.POSSIBLE_DUPLICATE, f"already recorded as {entry_id}")
+        self.entry_id = entry_id
 
 
 def error_envelope(

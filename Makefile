@@ -1,4 +1,4 @@
-.PHONY: bootstrap check test ci-check
+.PHONY: bootstrap check test ci-check rollback-check
 
 JUNIT_XML ?=
 
@@ -7,8 +7,8 @@ bootstrap:
 
 check:
 	uv lock --check
-	uv run --locked ruff check src tests
-	uv run --locked ruff format --check src tests
+	uv run --locked ruff check src tests scripts
+	uv run --locked ruff format --check src tests scripts
 	uv run --locked mypy src
 	uv run --locked pytest -m 'not live' -q tests $(wildcard publish/test_check.py) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 	git diff --check
@@ -20,3 +20,6 @@ ci-check: bootstrap
 	mkdir -p reports/junit
 	$(MAKE) check JUNIT_XML=reports/junit/check.xml
 	test -s reports/junit/check.xml
+
+rollback-check:
+	uv run --locked python scripts/rollback-check.py

@@ -25,7 +25,6 @@ def _make_store(tmp_path: Path) -> LedgerStore:
     return LedgerStore(
         tmp_path / "iou_ledger.db",
         tmp_path / "exports",
-        tmp_path / "attachments",
         cursor_secret="test-cursor-secret-0123456789abcdef",
     )
 
@@ -110,13 +109,12 @@ def test_store_lifecycle_reconciliation_and_zero_free_text_export(tmp_path: Path
         description="SECRET_WIRE_REF",
     )
 
-    # Upload an attachment to ensure attachment filenames never leak into export
-    store.add_attachment(
+    # The evidence link must never leak into the export either.
+    store.edit_entry(
         "demo-group",
         e_exp.id,
         "alice",
-        data=b"%PDF-1.7\nfake-pdf-body",
-        original_filename="SECRET_INVOICE_FILENAME.pdf",
+        evidence_url="https://docs.example.test/SECRET_INVOICE_FILENAME",
     )
     store.export_group("demo-group")
 
@@ -432,6 +430,7 @@ def test_concurrent_writes_and_exports_never_truncate_or_stale(tmp_path: Path) -
                     kind="expense",
                     paid_by="alice",
                     description=f"t{tid}-{idx}",
+                    allow_duplicate=True,
                 )
         except BaseException as exc:  # pragma: no cover - surfaced below
             errors.append(exc)
@@ -532,8 +531,8 @@ def test_idempotent_schema_migration_preserves_legacy_db_and_attachments(tmp_pat
         conn.close()
 
     # Opening LedgerStore twice must migrate idempotently without dropping attachments
-    store1 = LedgerStore(db_path, tmp_path / "exports", tmp_path / "attachments")
-    store2 = LedgerStore(db_path, tmp_path / "exports", tmp_path / "attachments")
+    store1 = LedgerStore(db_path, tmp_path / "exports")
+    store2 = LedgerStore(db_path, tmp_path / "exports")
     assert store2.integrity_check() is True
 
     ent = store1.get_entry("legacy", "ent_legacy1", "alice")
@@ -794,7 +793,7 @@ def test_create_group_with_members_validation_and_rollback(tmp_path: Path) -> No
     assert store.get_display_names(["stranger"]) == {}
 
 
-def test_refresh_stale_month_exports_only_rolls_over_on_month_boundary(tmp_path: Path) -> None:
+def test_refresh_stale_exports_only_rolls_over_on_month_boundary(tmp_path: Path) -> None:
     from datetime import datetime, timezone
 
     store = _make_store(tmp_path)
@@ -821,20 +820,20 @@ def test_refresh_stale_month_exports_only_rolls_over_on_month_boundary(tmp_path:
 
     # Same month (Nov 30): must NOT rewrite (avoids volatile daily churn).
     same_month = datetime(2026, 11, 30, 23, 59, 0, tzinfo=timezone.utc)
-    assert store.refresh_stale_month_exports(now=same_month) == []
+    assert store.refresh_stale_exports(now=same_month) == []
     assert latest_path.read_bytes() == before_bytes
 
     # Next month (Dec 1): rewrites once so downstream month-end closing advances.
     next_month = datetime(2026, 12, 1, 0, 5, 0, tzinfo=timezone.utc)
-    assert store.refresh_stale_month_exports(now=next_month) == ["quiet-group"]
+    assert store.refresh_stale_exports(now=next_month) == ["quiet-group"]
     payload = json.loads(latest_path.read_text(encoding="utf-8"))
     assert payload["exported_at"] == "2026-12-01T00:05:00Z"
 
     # Second check in the same new month: no-op.
     later_dec = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
-    assert store.refresh_stale_month_exports(now=later_dec) == []
+    assert store.refresh_stale_exports(now=later_dec) == []
 
     # Missing latest.json: recreated.
     latest_path.unlink()
-    assert store.refresh_stale_month_exports(now=later_dec) == ["quiet-group"]
+    assert store.refresh_stale_exports(now=later_dec) == ["quiet-group"]
     assert latest_path.is_file()

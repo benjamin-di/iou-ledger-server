@@ -16,7 +16,7 @@ from iou_ledger.settings import Settings
 from iou_ledger.store import LedgerStore
 
 GOLDEN_PATH = Path(__file__).parent / "golden_tools.json"
-SURFACE_BUDGET_BYTES = 10_000
+SURFACE_BUDGET_BYTES = 13_000
 ROOT_COMBINATORS = {"oneOf", "anyOf", "allOf", "not", "if"}
 
 
@@ -30,7 +30,6 @@ def _setup(tmp_path: Path, *, soft_cap: int = 50_000, hard_cap: int = 500_000):
     store = LedgerStore(
         settings.db_path,
         settings.resolved_export_dir,
-        settings.attachments_dir,
         cursor_secret="wire-cursor-secret",
     )
     store.create_group("group-a", "Group A", export_owner_person_id="alice")
@@ -70,7 +69,7 @@ async def test_golden_tool_surface_budget_and_schema_rules(tmp_path: Path) -> No
     async with Client(mcp) as client:
         tools = await client.list_tools()
 
-    assert len(tools) == 12
+    assert len(tools) == 14
     snap = [
         {
             "name": t.name,
@@ -98,6 +97,8 @@ async def test_golden_tool_surface_budget_and_schema_rules(tmp_path: Path) -> No
     }
     write_tools = {
         "iou_add_entry",
+        "iou_edit_entry",
+        "iou_reverse_entry",
         "iou_delete_entry",
         "iou_undo_delete",
         "iou_flag_entry",
@@ -395,6 +396,8 @@ async def test_r1_soft_cap_review_confirmed_readback_delete_undo_and_upload_link
                         "from_amount_minor": 40_000,
                         "to_currency": "USD",
                         "rate": "1.5",
+                        "paid_by_from": "bob",
+                        "counterparty": "alice",
                         "confirmed": True,
                     },
                 )
@@ -432,7 +435,6 @@ async def test_iou_create_group_admin_gating_and_http_header(tmp_path: Path) -> 
     store = LedgerStore(
         settings.db_path,
         settings.resolved_export_dir,
-        settings.attachments_dir,
         cursor_secret="wire-cursor-secret",
     )
     mcp = create_mcp(settings, store)
@@ -622,7 +624,6 @@ async def test_iou_create_group_admin_gating_and_http_header(tmp_path: Path) -> 
     standalone_store = LedgerStore(
         standalone_settings.db_path,
         standalone_settings.resolved_export_dir,
-        standalone_settings.attachments_dir,
     )
     alice_tok = "a" * 40
     bob_tok = "b" * 40

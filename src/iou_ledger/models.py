@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .results import ErrorCode, LedgerError
 
 EntryKind = Literal["opening", "expense", "settlement"]
+# What people choose. A loan is stored and exported as an opening balance transfer.
+WriteKind = Literal["expense", "settlement", "loan", "opening"]
+MONEY_FIELDS: frozenset[str] = frozenset(
+    {"date", "currency", "amount_minor", "kind", "paid_by", "shares"}
+)
 FlagStatus = Literal["open", "resolved"]
 
 GROUP_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -53,6 +60,19 @@ THREE_DECIMAL_CURRENCIES: frozenset[str] = frozenset(
     }
 )
 
+# Circulating ISO-4217 currencies. Checked on new writes only, so stored history always loads.
+ISO_CURRENCIES: frozenset[str] = frozenset(
+    (
+        "AED AFN ALL AMD AOA ARS AUD AWG AZN BAM BBD BDT BHD BIF BMD BND BOB BRL BSD BTN BWP BYN "
+        "BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP "
+        "GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS "
+        "KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR "
+        "MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD "
+        "RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP TRY "
+        "TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG "
+    ).split()
+)
+
 
 def validate_group_id(group_id: str) -> str:
     if not isinstance(group_id, str) or not GROUP_ID_RE.fullmatch(group_id):
@@ -77,10 +97,26 @@ def validate_person_id(person_id: str) -> str:
     return person_id
 
 
+def validate_party_id(person_id: str) -> str:
+    """Validate someone who holds a balance, and therefore owns a <person_id>.json snapshot."""
+    pid = validate_person_id(person_id)
+    if pid == "latest":
+        raise LedgerError(ErrorCode.INVALID_ARGUMENT, "person_id 'latest' is reserved for exports")
+    return pid
+
+
 def validate_currency(currency: str) -> str:
     code = currency.strip().upper() if isinstance(currency, str) else ""
     if not CURRENCY_RE.fullmatch(code):
         raise LedgerError(ErrorCode.INVALID_ARGUMENT, "currency must be a 3-letter ISO-4217 code")
+    return code
+
+
+def validate_new_currency(currency: str) -> str:
+    """Validate the currency of a new write against circulating ISO-4217 codes."""
+    code = validate_currency(currency)
+    if code not in ISO_CURRENCIES:
+        raise LedgerError(ErrorCode.INVALID_ARGUMENT, f"unknown ISO-4217 currency {code}")
     return code
 
 
@@ -92,6 +128,24 @@ def validate_date(value: str) -> str:
     except ValueError as exc:
         raise LedgerError(ErrorCode.INVALID_ARGUMENT, "invalid calendar date") from exc
     return value
+
+
+def validate_evidence_url(value: str) -> str:
+    """Accept an empty value or a plain https link to the document behind an entry."""
+    url = value.strip()
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        valid = parts.scheme == "https" and bool(parts.hostname) and not parts.username
+    except ValueError:
+        valid = False
+    if not valid or len(url) > 1000 or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise LedgerError(
+            ErrorCode.INVALID_ARGUMENT,
+            "evidence link must be an https URL of at most 1000 characters",
+        )
+    return url
 
 
 def minor_units_for(currency: str) -> int:
@@ -142,6 +196,9 @@ def parse_decimal_to_minor(raw: str, currency: str, *, allow_zero: bool = False)
         dec = Decimal(cleaned)
     except InvalidOperation as exc:
         raise LedgerError(ErrorCode.INVALID_ARGUMENT, "invalid decimal amount") from exc
+    # Refused before scaling: "1e999999" would otherwise expand into a huge integer.
+    if dec.is_finite() and dec.adjusted() > 15:
+        raise LedgerError(ErrorCode.INVALID_ARGUMENT, "amount is too large")
     if not dec.is_finite() or (dec < 0 if allow_zero else dec <= 0):
         raise LedgerError(
             ErrorCode.INVALID_ARGUMENT,
@@ -252,21 +309,6 @@ class EntryShare(BaseModel):
     share_minor: int = Field(ge=0)
 
 
-class AttachmentRecord(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    id: str
-    group_id: str
-    entry_id: str
-    original_filename: str
-    content_type: str
-    size_bytes: int
-    sha256: str
-    storage_relpath: str
-    uploaded_by: str
-    created_at: str
-
-
 class EntryEventRecord(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -278,6 +320,26 @@ class EntryEventRecord(BaseModel):
     actor_person_id: str
     payload_json: str
     created_at: str
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.payload_json)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @property
+    def changes(self) -> dict[str, dict[str, Any]]:
+        """Return {field: {"before", "after"}} for an edit, and nothing for other events."""
+        if self.action != "edit":
+            return {}
+        before, after = self.payload["before"], self.payload["after"]
+        return {
+            field: {"before": before[field], "after": after[field]}
+            for field in before
+            if before[field] != after[field]
+        }
 
 
 class EntryRecord(BaseModel):
@@ -306,13 +368,55 @@ class EntryRecord(BaseModel):
     flag_resolution: str | None = None
     fx_pair_id: str | None = None
     shares: list[EntryShare] = Field(default_factory=list)
-    attachments: list[AttachmentRecord] = Field(default_factory=list)
+    loan: bool = False
+    evidence_url: str = ""
+    reverses_entry_id: str | None = None
+    reversed_by_entry_id: str | None = None
+    revision: int = 0
+
+    @property
+    def kind_label(self) -> WriteKind:
+        return "loan" if self.loan and self.kind == "opening" else self.kind
+
+    def editable_fields(self) -> dict[str, Any]:
+        return {
+            "date": self.date,
+            "currency": self.currency,
+            "amount_minor": self.amount_minor,
+            "kind": self.kind_label,
+            "paid_by": self.paid_by,
+            "shares": {s.person_id: s.share_minor for s in self.shares},
+            "description": self.description,
+            "notes": self.notes,
+            "evidence_url": self.evidence_url,
+        }
 
     def delta_for(self, person_id: str) -> int:
         """Signed integer net balance change for person_id (+ receivable, - payable)."""
         paid = self.amount_minor if self.paid_by == person_id else 0
         owed = sum(share.share_minor for share in self.shares if share.person_id == person_id)
         return paid - owed
+
+
+def split_kind(kind: str) -> tuple[EntryKind, bool]:
+    """Map a chosen kind to (stored kind, loan marker)."""
+    if kind == "loan":
+        return ("opening", True)
+    if kind not in {"opening", "expense", "settlement"}:
+        raise LedgerError(ErrorCode.INVALID_ARGUMENT, "invalid entry kind")
+    return (kind, False)  # type: ignore[return-value]
+
+
+def reversal_terms(entry: EntryRecord) -> tuple[str, int]:
+    """Return (who pays the money back on paper, amount) for a full reversal."""
+    owing = [s for s in entry.shares if s.share_minor and s.person_id != entry.paid_by]
+    if len(owing) != 1:
+        raise LedgerError(
+            ErrorCode.INVALID_ARGUMENT,
+            "only an entry owed by exactly one other person can be reversed; "
+            "record settlements instead",
+        )
+    return (owing[0].person_id, owing[0].share_minor)
 
 
 class ExportEntry(BaseModel):

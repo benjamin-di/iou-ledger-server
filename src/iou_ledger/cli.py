@@ -20,31 +20,30 @@ from .store import LedgerStore
 from .web import create_web_app
 
 logger = logging.getLogger("iou_ledger.cli")
-_EXPORT_ROLLOVER_INTERVAL_SECONDS = 3600.0
+_EXPORT_REFRESH_INTERVAL_SECONDS = 300.0
 
 
 def _open_store(settings: Settings) -> LedgerStore:
     return LedgerStore(
         settings.db_path,
         settings.resolved_export_dir,
-        settings.attachments_dir,
         cursor_secret=settings.cursor_secret,
     )
 
 
-async def _export_rollover_loop(
+async def _export_refresh_loop(
     store: LedgerStore,
     stop_event: asyncio.Event,
     *,
-    interval_seconds: float = _EXPORT_ROLLOVER_INTERVAL_SECONDS,
+    interval_seconds: float = _EXPORT_REFRESH_INTERVAL_SECONDS,
 ) -> None:
     while not stop_event.is_set():
         try:
-            refreshed = await asyncio.to_thread(store.refresh_stale_month_exports)
+            refreshed = await asyncio.to_thread(store.refresh_stale_exports)
             if refreshed:
-                logger.info("refreshed month-rollover exports for groups: %s", ", ".join(refreshed))
+                logger.info("refreshed exports for groups: %s", ", ".join(refreshed))
         except Exception:
-            logger.exception("month-rollover export check failed")
+            logger.exception("export refresh failed")
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
         except TimeoutError:
@@ -75,7 +74,7 @@ async def _run_both_servers(
 
     stop_event = asyncio.Event()
     bg_tasks: list[asyncio.Task[None]] = [
-        asyncio.create_task(_export_rollover_loop(store, stop_event)),
+        asyncio.create_task(_export_refresh_loop(store, stop_event)),
     ]
     if settings.notifications_enabled:
         bg_tasks.append(

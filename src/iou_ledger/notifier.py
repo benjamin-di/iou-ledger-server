@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
-import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,14 +15,24 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .build_identity import BUILD
-from .models import EntryEventRecord, EntryRecord, GroupRecord, format_money, validate_person_id
+from .history import describe_changes
+from .models import (
+    MONEY_FIELDS,
+    EntryEventRecord,
+    EntryRecord,
+    GroupRecord,
+    format_money,
+    validate_person_id,
+)
 from .results import LedgerError
 from .settings import Settings
 from .store import LedgerStore
 
 logger = logging.getLogger("iou_ledger.notifier")
 
-_IMMEDIATE_ACTIONS: frozenset[str] = frozenset({"flag", "resolve_flag", "delete", "undo_delete"})
+_IMMEDIATE_ACTIONS: frozenset[str] = frozenset(
+    {"edit", "flag", "resolve_flag", "delete", "undo_delete"}
+)
 _FX_GROUPED_ACTIONS: frozenset[str] = frozenset(
     {"create", "delete", "undo_delete", "flag", "resolve_flag"}
 )
@@ -79,39 +88,51 @@ def _display_name(person_id: str, names: dict[str, str]) -> str:
     return names.get(person_id) or person_id
 
 
-def _extract_payload_str(payload_json: str, key: str) -> str:
-    try:
-        data = json.loads(payload_json)
-    except (ValueError, TypeError):
-        return ""
-    if not isinstance(data, dict):
-        return ""
-    val = data.get(key)
-    return str(val).strip() if isinstance(val, str) else ""
+def _payload_text(event: EntryEventRecord, key: str) -> str:
+    val = event.payload.get(key)
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _with_note(detail: str, note: str) -> str:
+    return f"{detail}: {note}" if note else detail
 
 
 @dataclass(frozen=True)
 class _DigestItem:
-    category: str  # "expense" | "settlement_fx" | "flag" | "deletion"
+    category: str  # "expense" | "settlement_fx" | "edit" | "flag" | "deletion"
     date: str
     actor_id: str
     title: str
     detail: str
     amount_text: str
     delta_text: str
-    attachment_count: int = 0
     currency: str = ""
     delta_minor: int = 0
 
 
+def _edit_effect(event: EntryEventRecord, party: str) -> tuple[int, int]:
+    """Return the party's (before, after) balance effect of the entry this edit changed."""
+
+    def effect(side: str) -> int:
+        entry = event.payload[side]
+        paid = entry["amount_minor"] if entry["paid_by"] == party else 0
+        return int(paid - entry["shares"].get(party, 0))
+
+    return (effect("before"), effect("after"))
+
+
 def _affects_party(
-    entry: EntryRecord | None,
+    event: EntryEventRecord,
     entries_by_id: dict[str, EntryRecord],
     acting_party: str,
 ) -> bool:
-    """Return True when the entry (or either leg of its FX pair) changes acting_party's balance."""
-    if entry is None:
+    """Return True when the event concerns money that changes acting_party's balance."""
+    entry = entries_by_id.get(event.entry_id)
+    if entry is None or event.action == "reverse":
+        # The reversal itself is a new entry and is announced as one.
         return False
+    if event.action == "edit":
+        return bool(MONEY_FIELDS & set(event.changes)) and any(_edit_effect(event, acting_party))
     if entry.fx_pair_id:
         legs = [e for e in entries_by_id.values() if e.fx_pair_id == entry.fx_pair_id]
         return any(leg.delta_for(acting_party) != 0 for leg in legs)
@@ -153,6 +174,7 @@ def _build_digest_items(
             key = f"fx:{entry.fx_pair_id}" if (entry and entry.fx_pair_id) else f"e:{ev.entry_id}"
             final_del_seq_by_key[key] = ev.seq
 
+    created_here = {ev.entry_id for ev in other_events if ev.action == "create"}
     items: list[_DigestItem] = []
     seen_fx_actions: set[tuple[str, str]] = set()
     seen_entry_actions: set[tuple[str, str]] = set()
@@ -163,6 +185,9 @@ def _build_digest_items(
         entry = entries_by_id.get(ev.entry_id)
         if entry is None:
             continue
+
+        if ev.action == "undo_delete" and ev.entry_id in created_here:
+            continue  # Announced as new in this batch, which already counts it once.
 
         if ev.action in {"delete", "undo_delete"}:
             del_key = f"fx:{entry.fx_pair_id}" if entry.fx_pair_id else f"e:{ev.entry_id}"
@@ -211,7 +236,9 @@ def _build_digest_items(
                             date=leg_a.date,
                             actor_id=ev.actor_person_id,
                             title=f"Deleted FX: {desc}",
-                            detail=f"Deleted by {actor_name}",
+                            detail=_with_note(
+                                f"Deleted by {actor_name}", _payload_text(ev, "reason")
+                            ),
                             amount_text=amt_text,
                             delta_text="",
                         )
@@ -229,9 +256,7 @@ def _build_digest_items(
                         )
                     )
                 elif ev.action == "flag":
-                    reason = (
-                        _extract_payload_str(ev.payload_json, "reason") or leg_a.flag_reason or ""
-                    )
+                    reason = _payload_text(ev, "reason") or leg_a.flag_reason or ""
                     detail = f"FX flagged by {actor_name}" + (f": {reason}" if reason else "")
                     items.append(
                         _DigestItem(
@@ -245,11 +270,7 @@ def _build_digest_items(
                         )
                     )
                 elif ev.action == "resolve_flag":
-                    resolution = (
-                        _extract_payload_str(ev.payload_json, "resolution")
-                        or leg_a.flag_resolution
-                        or ""
-                    )
+                    resolution = _payload_text(ev, "resolution") or leg_a.flag_resolution or ""
                     detail = f"FX flag resolved by {actor_name}" + (
                         f": {resolution}" if resolution else ""
                     )
@@ -266,26 +287,46 @@ def _build_digest_items(
                     )
                 continue
 
+        if ev.action == "edit":
+            before, after = _edit_effect(ev, acting_party)
+            detail = "; ".join(describe_changes(ev, names))
+            items.append(
+                _DigestItem(
+                    category="edit",
+                    date=entry.date,
+                    actor_id=ev.actor_person_id,
+                    title=entry.description.strip() or entry.kind_label.capitalize(),
+                    detail=_with_note(
+                        f"Corrected by {_display_name(ev.actor_person_id, names)}",
+                        " · ".join(part for part in (detail, _payload_text(ev, "reason")) if part),
+                    ),
+                    amount_text=_format_signed_money(after, ev.payload["after"]["currency"]),
+                    delta_text=f"was {_format_signed_money(before, ev.payload['before']['currency'])}",
+                )
+            )
+            continue
+
         dedup_key = (ev.entry_id, ev.action)
         if dedup_key in seen_entry_actions:
             continue
         seen_entry_actions.add(dedup_key)
 
-        desc = entry.description.strip() or entry.kind.capitalize()
+        desc = entry.description.strip() or entry.kind_label.capitalize()
         actor_name = _display_name(ev.actor_person_id, names)
         payer_name = _display_name(entry.paid_by, names)
         amt_text = format_money(entry.amount_minor, entry.currency)
         delta_minor = entry.delta_for(acting_party)
         delta_text = _format_signed_money(delta_minor, entry.currency)
-        att_count = len(entry.attachments)
 
         if ev.action == "create":
             category = "settlement_fx" if entry.kind == "settlement" else "expense"
-            if entry.kind == "settlement":
+            if entry.reverses_entry_id:
+                detail = _with_note(f"Cancelled by {actor_name}", entry.notes)
+            elif entry.kind == "settlement":
                 detail = f"Settlement paid by {payer_name}"
             else:
                 detail = f"Paid by {payer_name}"
-            if ev.actor_person_id != entry.paid_by:
+            if ev.actor_person_id != entry.paid_by and not entry.reverses_entry_id:
                 detail += f" (logged by {actor_name})"
             items.append(
                 _DigestItem(
@@ -296,13 +337,12 @@ def _build_digest_items(
                     detail=detail,
                     amount_text=amt_text,
                     delta_text=delta_text,
-                    attachment_count=att_count,
                     currency=entry.currency,
                     delta_minor=delta_minor,
                 )
             )
         elif ev.action == "flag":
-            reason = _extract_payload_str(ev.payload_json, "reason") or entry.flag_reason or ""
+            reason = _payload_text(ev, "reason") or entry.flag_reason or ""
             detail = f"Flagged by {actor_name}" + (f": {reason}" if reason else "")
             items.append(
                 _DigestItem(
@@ -316,9 +356,7 @@ def _build_digest_items(
                 )
             )
         elif ev.action == "resolve_flag":
-            resolution = (
-                _extract_payload_str(ev.payload_json, "resolution") or entry.flag_resolution or ""
-            )
+            resolution = _payload_text(ev, "resolution") or entry.flag_resolution or ""
             detail = f"Flag resolved by {actor_name}" + (f": {resolution}" if resolution else "")
             items.append(
                 _DigestItem(
@@ -338,7 +376,10 @@ def _build_digest_items(
                     date=entry.date,
                     actor_id=ev.actor_person_id,
                     title=f"Deleted: {desc}",
-                    detail=f"Deleted by {actor_name} (was paid by {payer_name})",
+                    detail=_with_note(
+                        f"Deleted by {actor_name} (was paid by {payer_name})",
+                        _payload_text(ev, "reason"),
+                    ),
                     amount_text=amt_text,
                     delta_text="",
                 )
@@ -372,6 +413,8 @@ def _render_subject(
         it = items[0]
         if it.category == "flag":
             raw = f"[Split · {group.name}] {actor_label}: {it.title} (flag update)"
+        elif it.category == "edit":
+            raw = f'[Split · {group.name}] {actor_label} corrected "{it.title}"'
         elif it.category == "deletion":
             raw = f"[Split · {group.name}] {it.title}"
         else:
@@ -443,6 +486,7 @@ def _render_email(
         ("flag", "Flags & Review"),
         ("expense", "New Expenses"),
         ("settlement_fx", "Settlements & FX Conversions"),
+        ("edit", "Corrections"),
         ("deletion", "Deletions & Restores"),
     ]
 
@@ -455,16 +499,6 @@ def _render_email(
         rows_html: list[str] = []
         sec_md_parts.append(f"\n### {heading}\n")
         for it in cat_items:
-            att_html = ""
-            att_md = ""
-            if it.attachment_count > 0:
-                noun = "receipt" if it.attachment_count == 1 else "receipts"
-                att_html = (
-                    f' <span class="pill" style="display:inline-block;font-size:11px;font-weight:600;'
-                    f"color:#24292f;background:#f1f3f6;border:1px solid #d8dee4;"
-                    f'padding:1px 6px;border-radius:4px;">{it.attachment_count} {noun} attached</span>'
-                )
-                att_md = f" ({it.attachment_count} {noun} attached)"
             delta_cell = (
                 f'<div class="secondary" style="font-size:12px;color:#363c44;">{html.escape(it.delta_text)}</div>'
                 if it.delta_text
@@ -473,7 +507,7 @@ def _render_email(
             rows_html.append(
                 "<tr>"
                 f'<td class="rule" style="padding:9px 0;border-bottom:1px solid #dce1e5;vertical-align:top;">'
-                f'<div style="font-weight:600;">{html.escape(it.title)}{att_html}</div>'
+                f'<div style="font-weight:600;">{html.escape(it.title)}</div>'
                 f'<div class="muted" style="font-size:12px;color:#62676f;">{html.escape(it.date)} · {html.escape(it.detail)}</div>'
                 "</td>"
                 f'<td class="rule" style="padding:9px 0 9px 12px;border-bottom:1px solid #dce1e5;text-align:right;white-space:nowrap;vertical-align:top;">'
@@ -484,7 +518,7 @@ def _render_email(
             )
             delta_md = f" | your share: {it.delta_text}" if it.delta_text else ""
             sec_md_parts.append(
-                f"- **{it.date}** {it.title}{att_md} — {it.detail} ({it.amount_text}{delta_md})"
+                f"- **{it.date}** {it.title} — {it.detail} ({it.amount_text}{delta_md})"
             )
         sec_html_parts.append(
             f'<h3 class="rule" style="margin:22px 0 8px 0;font-size:13px;font-weight:700;'
@@ -540,7 +574,6 @@ def render_sample_email(public_url: str) -> tuple[str, str, dict[str, Any]]:
             detail="Added by Alex · Paid by Alex (split 50/50)",
             amount_text="HK$480.00",
             delta_text="−HK$240.00",
-            attachment_count=1,
             delta_minor=-24000,
             currency="HKD",
             actor_id="alex",
@@ -552,7 +585,6 @@ def render_sample_email(public_url: str) -> tuple[str, str, dict[str, Any]]:
             detail="Recorded by Alex",
             amount_text="HK$100.00",
             delta_text="+HK$100.00",
-            attachment_count=0,
             delta_minor=10000,
             currency="HKD",
             actor_id="alex",
@@ -760,10 +792,13 @@ class SplitNotifier:
         acting_party = str(bal_info["acting_as"])
         balances: dict[str, int] = dict(bal_info["balances"])
 
+        # An entry someone else created in this batch is news in its final state only.
+        created_here = {e.entry_id for e in other_events if e.action == "create"}
         relevant_events = [
             e
             for e in other_events
-            if _affects_party(entries_by_id.get(e.entry_id), entries_by_id, acting_party)
+            if _affects_party(e, entries_by_id, acting_party)
+            and not (e.action == "edit" and e.entry_id in created_here)
         ]
         if not relevant_events:
             await asyncio.to_thread(
@@ -775,7 +810,7 @@ class SplitNotifier:
             stats["deferred"] += 1
             return
 
-        involved_people = {acting_party, person_id}
+        involved_people = {acting_party, person_id, *group.members}
         for ev in relevant_events:
             involved_people.add(ev.actor_person_id)
             entry = entries_by_id.get(ev.entry_id)

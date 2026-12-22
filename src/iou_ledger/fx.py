@@ -12,6 +12,8 @@ from .models import minor_units_for, validate_currency, validate_date
 from .results import ErrorCode, LedgerError
 
 STALE_RATE_DAYS = 7
+# Far above any configurable hard cap that makes sense, and safely inside Decimal precision.
+MAX_CONVERSION_MINOR = 10**15
 
 
 def parse_fx_rate(raw: Decimal | str) -> Decimal:
@@ -32,12 +34,14 @@ def parse_fx_rate(raw: Decimal | str) -> Decimal:
         raise LedgerError(ErrorCode.INVALID_ARGUMENT, "invalid rate type")
     if not dec.is_finite() or dec <= 0:
         raise LedgerError(ErrorCode.INVALID_ARGUMENT, "rate must be positive")
+    if not -12 <= dec.adjusted() <= 12:
+        raise LedgerError(ErrorCode.INVALID_ARGUMENT, "rate is out of range")
     return dec
 
 
 def format_fx_rate(rate: Decimal, *, max_decimals: int = 6) -> str:
-    """Format a positive Decimal rate cleanly with up to max_decimals fractional digits."""
-    quant = Decimal(10) ** (-max_decimals)
+    """Format a positive rate with max_decimals places, or six significant digits if smaller."""
+    quant = Decimal(10) ** min(-max_decimals, rate.adjusted() - 5)
     rounded = rate.quantize(quant, rounding=ROUND_HALF_UP).normalize()
     text = format(rounded, "f")
     if "." in text:
@@ -61,8 +65,11 @@ def convert_minor_amount(
     dec_rate = parse_fx_rate(rate)
     from_major = Decimal(from_amount_minor) / (Decimal(10) ** src_mu)
     to_major = from_major * dec_rate
-    to_minor = (to_major * (Decimal(10) ** dst_mu)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return int(to_minor)
+    to_minor = to_major * (Decimal(10) ** dst_mu)
+    # Checked before rounding: quantize fails on values wider than the Decimal context.
+    if to_minor > MAX_CONVERSION_MINOR:
+        raise LedgerError(ErrorCode.OVER_CAP, "converted amount is too large")
+    return int(to_minor.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def derive_fx_rate(
@@ -79,6 +86,52 @@ def derive_fx_rate(
     from_major = Decimal(from_amount_minor) / (Decimal(10) ** src_mu)
     to_major = Decimal(to_amount_minor) / (Decimal(10) ** dst_mu)
     return to_major / from_major
+
+
+def resolve_conversion(
+    from_amount_minor: int,
+    from_currency: str,
+    to_currency: str,
+    *,
+    rate: Decimal | str | None,
+    to_amount_minor: int | None,
+) -> tuple[int, Decimal]:
+    """Return (target minor units, rate) that agree with each other.
+
+    An explicit target amount is what actually changed hands, so the recorded rate is derived
+    from the two amounts. A supplied rate that disagrees by more than rounding is refused.
+    """
+    if max(from_amount_minor, to_amount_minor or 0) > MAX_CONVERSION_MINOR:
+        raise LedgerError(ErrorCode.OVER_CAP, "amount is too large")
+    given = None if rate is None or rate == "" else parse_fx_rate(rate)
+    if to_amount_minor is None:
+        if given is None:
+            raise LedgerError(ErrorCode.INVALID_ARGUMENT, "rate or to_amount_minor is required")
+        target = convert_minor_amount(from_amount_minor, from_currency, to_currency, given)
+        if target <= 0:
+            raise LedgerError(
+                ErrorCode.INVALID_ARGUMENT, "converted target amount must be positive"
+            )
+        return (target, given)
+    if (
+        not isinstance(to_amount_minor, int)
+        or isinstance(to_amount_minor, bool)
+        or to_amount_minor <= 0
+    ):
+        raise LedgerError(ErrorCode.INVALID_ARGUMENT, "to_amount_minor must be a positive integer")
+    actual = derive_fx_rate(from_amount_minor, from_currency, to_amount_minor, to_currency)
+    if given is not None:
+        # Accept a rounded quote (within 0.5%), or a target within half a minor unit of what the
+        # rate gives, whichever way the exact half was rounded.
+        scale = Decimal(10) ** (minor_units_for(to_currency) - minor_units_for(from_currency))
+        off_by = abs(Decimal(from_amount_minor) * given * scale - to_amount_minor)
+        if abs(given - actual) > actual * Decimal("0.005") and off_by > Decimal("0.5"):
+            raise LedgerError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"rate {format_fx_rate(given)} does not match the two amounts "
+                f"(they imply {format_fx_rate(actual)})",
+            )
+    return (to_amount_minor, actual)
 
 
 def load_fx_rates(path: Path | None) -> dict[str, Any] | None:

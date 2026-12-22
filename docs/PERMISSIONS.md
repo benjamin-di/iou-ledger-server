@@ -26,15 +26,16 @@ These surfaces never substitute for each other:
 ## Side-Effect Policy
 
 - **R0 (read)**: `iou_status`, `iou_list_groups`, `iou_get_balances`, `iou_list_entries`, `iou_get_entry`.
-- **R1 (reversible write / admin write)**: `iou_add_entry`, `iou_delete_entry`, `iou_undo_delete`, `iou_flag_entry`, `iou_resolve_flag`, `iou_convert_balance`, `iou_create_group` (admin-only).
+- **R1 (reversible write / admin write)**: `iou_add_entry`, `iou_edit_entry`, `iou_reverse_entry`, `iou_delete_entry`, `iou_undo_delete`, `iou_flag_entry`, `iou_resolve_flag`, `iou_convert_balance`, `iou_create_group` (admin-only).
   - Entries are never hard-deleted; `iou_delete_entry` sets `deleted=true` and `iou_undo_delete` restores `deleted=false` (applying atomically to paired FX conversion legs).
   - Every write appends an immutable row to `entry_events`.
-  - Entries and FX conversions exceeding `IOU_LEDGER_SOFT_CAP_MINOR` return `requires_review` until repeated with `confirmed=true`.
+  - Any member may correct, reverse or delete any entry of the group. Changing the money of, or deleting, an entry someone else recorded requires a reason, which the history shows.
+  - Entries and FX conversions exceeding `IOU_LEDGER_SOFT_CAP_MINOR` return `requires_review` until repeated with `confirmed=true`. Corrections and reversals are confirmed with the revision the preview showed.
   - Entries and FX conversions exceeding `IOU_LEDGER_HARD_CAP_MINOR` are refused with `over_cap`.
   - Flagging and resolving flags never alter balances or `iou-export/1`.
-  - No tool sends emails, push notifications, or external payments.
+  - No tool sends emails, push notifications, or external payments itself. The optional background notifier emails subscribed members about changes to their balance.
 
 ## Attachments (Retired)
 
-- Web upload/download routes and the `iou_upload_link` MCP tool have been retired.
-- The existing `attachments` SQLite table is retained inertly with no destructive migration.
+- Uploads and downloads no longer exist. Entries link to documents by https URL, and access to those stays with the system that hosts them.
+- The `attachments` table is kept unread so that backups and older releases continue to work.
