@@ -12,13 +12,25 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from .export import exports_current, write_group_exports
+from .export import (
+    direct_person_groups,
+    ensure_people_export_dir,
+    exports_current,
+    people_export_lock,
+    person_export_current,
+    prune_stale_person_exports,
+    unlink_person_export,
+    write_group_exports,
+    write_people_exports,
+    write_person_export,
+)
 from .fx import format_fx_rate, resolve_conversion
 from .models import (
     MONEY_FIELDS,
@@ -210,6 +222,23 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
 
 
+def _validate_people_export_dir(
+    people_export_dir: Path,
+    export_dir: Path,
+    data_dir: Path,
+) -> Path:
+    if people_export_dir.is_symlink():
+        raise ValueError("people_export_dir must not be a symlink")
+    p_res = people_export_dir.resolve()
+    e_res = export_dir.resolve()
+    d_res = data_dir.resolve()
+    if p_res == e_res or p_res.is_relative_to(e_res) or e_res.is_relative_to(p_res):
+        raise ValueError("people_export_dir must be separate from export_dir")
+    if p_res == d_res or d_res.is_relative_to(p_res):
+        raise ValueError("people_export_dir must be a dedicated directory separate from data_dir")
+    return people_export_dir
+
+
 class LedgerStore:
     """Synchronous SQLite WAL store for groups, entries, audit events, and exports."""
 
@@ -218,14 +247,24 @@ class LedgerStore:
         db_path: Path,
         export_dir: Path,
         *,
+        people_export_dir: Path | None = None,
+        shared_party_id: str | None = None,
         cursor_secret: str = "default-cursor-secret",
     ) -> None:
         self.db_path = db_path
         self.export_dir = export_dir
+        raw_people_dir = (
+            people_export_dir if people_export_dir is not None else export_dir.parent / "people"
+        )
+        self.people_export_dir = _validate_people_export_dir(
+            raw_people_dir, self.export_dir, self.db_path.parent
+        )
+        self.shared_party_id = validate_person_id(shared_party_id) if shared_party_id else None
         self._cursor_secret = cursor_secret.encode("utf-8")
         self._write_lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.export_dir.mkdir(parents=True, exist_ok=True)
+        ensure_people_export_dir(self.people_export_dir)
         self._init_db()
 
     def _connect(
@@ -562,7 +601,7 @@ class LedgerStore:
                 ErrorCode.INVALID_ARGUMENT, "actor_person_id and party_person_id must differ"
             )
         now = _now_iso()
-        with self._write_lock:
+        with self._write_lock, people_export_lock(self.people_export_dir) as dir_fd:
             with self._write_tx() as conn:
                 grp = conn.execute("SELECT id FROM groups WHERE id = ?", (gid,)).fetchone()
                 if grp is None:
@@ -584,6 +623,15 @@ class LedgerStore:
                         ErrorCode.CONFLICT,
                         "actor_person_id is already a direct member of this group",
                     )
+                existing_delegate = conn.execute(
+                    "SELECT party_person_id FROM group_delegates WHERE group_id = ? AND actor_person_id = ?",
+                    (gid, actor),
+                ).fetchone()
+                previous_party = (
+                    str(existing_delegate["party_person_id"])
+                    if existing_delegate is not None
+                    else None
+                )
                 conn.execute(
                     """
                     INSERT INTO group_delegates (group_id, actor_person_id, party_person_id, added_at)
@@ -593,8 +641,30 @@ class LedgerStore:
                     """,
                     (gid, actor, party, now),
                 )
+                # Fail-closed revocation before commit: if unlinking the party's published
+                # snapshot fails, roll back the delegation instead of leaving revoked group
+                # data readable on disk.
+                unlink_person_export(self.people_export_dir, party, dir_fd=dir_fd)
             if display_name:
                 self.upsert_person(actor, display_name)
+            affected = {party}
+            if previous_party and previous_party != party:
+                affected.add(previous_party)
+            try:
+                groups_with_entries = self._all_groups_with_entries()
+                delegated_by_group = self._delegated_party_ids_by_group()
+                write_people_exports(
+                    self.people_export_dir,
+                    groups_with_entries,
+                    delegated_party_ids_by_group=delegated_by_group,
+                    excluded_party_ids=self._excluded_party_ids(),
+                    person_ids=affected,
+                    dir_fd=dir_fd,
+                )
+            except Exception:
+                logger.exception(
+                    "people export rewrite failed after revoked snapshot removal; will retry on refresh"
+                )
         return DelegateRecord(
             group_id=gid,
             actor_person_id=actor,
@@ -605,12 +675,20 @@ class LedgerStore:
     def remove_delegate(self, group_id: str, actor_person_id: str) -> bool:
         gid = validate_group_id(group_id)
         actor = validate_person_id(actor_person_id)
-        with self._write_lock, self._write_tx() as conn:
-            cur = conn.execute(
-                "DELETE FROM group_delegates WHERE group_id = ? AND actor_person_id = ?",
-                (gid, actor),
-            )
-        return cur.rowcount > 0
+        with self._write_lock:
+            with self._write_tx() as conn:
+                row = conn.execute(
+                    "SELECT party_person_id FROM group_delegates WHERE group_id = ? AND actor_person_id = ?",
+                    (gid, actor),
+                ).fetchone()
+                cur = conn.execute(
+                    "DELETE FROM group_delegates WHERE group_id = ? AND actor_person_id = ?",
+                    (gid, actor),
+                )
+            removed = cur.rowcount > 0
+            if removed and row is not None:
+                self._export_people_after_commit(person_ids={str(row["party_person_id"])})
+        return removed
 
     def list_delegates(self, group_id: str) -> list[DelegateRecord]:
         gid = validate_group_id(group_id)
@@ -827,16 +905,89 @@ class LedgerStore:
             ).fetchall()
             return self._hydrate_entries(conn, rows)
 
+    def _delegated_party_ids_by_group(self) -> dict[str, set[str]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT group_id, party_person_id FROM group_delegates"
+            ).fetchall()
+        by_group: dict[str, set[str]] = {}
+        for row in rows:
+            by_group.setdefault(str(row["group_id"]), set()).add(str(row["party_person_id"]))
+        return by_group
+
+    def _excluded_party_ids(self) -> frozenset[str]:
+        return frozenset({self.shared_party_id}) if self.shared_party_id else frozenset()
+
+    def _all_groups_with_entries(self) -> list[tuple[GroupRecord, list[EntryRecord]]]:
+        out: list[tuple[GroupRecord, list[EntryRecord]]] = []
+        for gid in self.list_all_group_ids():
+            group = self.get_group(gid)
+            entries = self._all_entries_for_export(group.id)
+            out.append((group, entries))
+        return out
+
+    def export_people(
+        self,
+        *,
+        person_ids: AbstractSet[str] | None = None,
+        exported_at: datetime | None = None,
+    ) -> list[Path]:
+        with self._write_lock, people_export_lock(self.people_export_dir) as dir_fd:
+            groups_with_entries = self._all_groups_with_entries()
+            delegated_by_group = self._delegated_party_ids_by_group()
+            return write_people_exports(
+                self.people_export_dir,
+                groups_with_entries,
+                delegated_party_ids_by_group=delegated_by_group,
+                excluded_party_ids=self._excluded_party_ids(),
+                person_ids=person_ids,
+                exported_at=exported_at,
+                dir_fd=dir_fd,
+            )
+
     def export_group(self, group_id: str, *, exported_at: datetime | None = None) -> list[Path]:
         with self._write_lock:
             group = self.get_group(group_id)
             entries = self._all_entries_for_export(group.id)
-            return write_group_exports(
+            written = write_group_exports(
                 self.export_dir,
                 group,
                 entries,
                 exported_at=exported_at,
             )
+            with people_export_lock(self.people_export_dir) as dir_fd:
+                groups_with_entries = self._all_groups_with_entries()
+                delegated_by_group = self._delegated_party_ids_by_group()
+                write_people_exports(
+                    self.people_export_dir,
+                    groups_with_entries,
+                    delegated_party_ids_by_group=delegated_by_group,
+                    excluded_party_ids=self._excluded_party_ids(),
+                    person_ids=set(group.members),
+                    exported_at=exported_at,
+                    dir_fd=dir_fd,
+                )
+            return written
+
+    def _export_people_after_commit(
+        self,
+        *,
+        person_ids: AbstractSet[str] | None = None,
+    ) -> None:
+        try:
+            with self._write_lock, people_export_lock(self.people_export_dir) as dir_fd:
+                groups_with_entries = self._all_groups_with_entries()
+                delegated_by_group = self._delegated_party_ids_by_group()
+                write_people_exports(
+                    self.people_export_dir,
+                    groups_with_entries,
+                    delegated_party_ids_by_group=delegated_by_group,
+                    excluded_party_ids=self._excluded_party_ids(),
+                    person_ids=person_ids,
+                    dir_fd=dir_fd,
+                )
+        except Exception:
+            logger.exception("people export failed after a committed write; will retry on refresh")
 
     def _export_after_commit(self, group_id: str) -> None:
         """Refresh snapshots for a write that is already durable.
@@ -848,6 +999,55 @@ class LedgerStore:
             self.export_group(group_id)
         except Exception:
             logger.exception("export failed after a committed write; group %s will retry", group_id)
+
+    def _refresh_stale_people_exports(self, *, now: datetime) -> list[str]:
+        refreshed_people: list[str] = []
+        try:
+            with self._write_lock, people_export_lock(self.people_export_dir) as dir_fd:
+                try:
+                    groups_with_entries = self._all_groups_with_entries()
+                    delegated_by_group = self._delegated_party_ids_by_group()
+                    by_person = direct_person_groups(
+                        groups_with_entries,
+                        delegated_party_ids_by_group=delegated_by_group,
+                        excluded_party_ids=self._excluded_party_ids(),
+                    )
+                except Exception:
+                    logger.exception("people export refresh preparation failed")
+                    return refreshed_people
+
+                for person_id, person_groups in sorted(by_person.items()):
+                    try:
+                        if person_export_current(
+                            self.people_export_dir,
+                            person_id,
+                            person_groups,
+                            now=now,
+                            dir_fd=dir_fd,
+                        ):
+                            continue
+                        write_person_export(
+                            self.people_export_dir,
+                            person_id,
+                            person_groups,
+                            exported_at=now,
+                            dir_fd=dir_fd,
+                        )
+                    except Exception:
+                        logger.exception("people export refresh failed for person %s", person_id)
+                        continue
+                    refreshed_people.append(person_id)
+
+                try:
+                    prune_stale_person_exports(
+                        self.people_export_dir, set(by_person.keys()), dir_fd=dir_fd
+                    )
+                except Exception:
+                    logger.exception("stale people export cleanup failed")
+        except Exception:
+            logger.exception("people export refresh failed to acquire lock")
+
+        return refreshed_people
 
     def refresh_stale_exports(self, *, now: datetime | None = None) -> list[str]:
         """Rewrite the snapshots of any group whose files do not match the ledger.
@@ -872,6 +1072,7 @@ class LedgerStore:
                 logger.exception("export refresh failed for group %s", group_id)
                 continue
             refreshed.append(group.id)
+        self._refresh_stale_people_exports(now=current)
         return refreshed
 
     def resolve_shares(

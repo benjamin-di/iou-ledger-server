@@ -18,6 +18,7 @@ class Settings:
         default_factory=lambda: Path(os.environ.get("IOU_LEDGER_DATA_DIR", "./data"))
     )
     export_dir: Path | None = None
+    people_export_dir: Path | None = None
     fx_rates_file: Path | None = None
     public_url: str = "http://127.0.0.1:8080"
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")
@@ -73,11 +74,21 @@ class Settings:
     def resolved_export_dir(self) -> Path:
         return self.export_dir if self.export_dir is not None else self.data_dir / "exports"
 
+    @property
+    def resolved_people_export_dir(self) -> Path:
+        return (
+            self.people_export_dir
+            if self.people_export_dir is not None
+            else self.data_dir / "people"
+        )
+
     @classmethod
     def from_env(cls) -> Settings:
         data_dir = Path(os.environ.get("IOU_LEDGER_DATA_DIR", "./data"))
         export_raw = os.environ.get("IOU_LEDGER_EXPORT_DIR", "").strip()
         export_dir = Path(export_raw) if export_raw else None
+        people_export_raw = os.environ.get("IOU_LEDGER_PEOPLE_EXPORT_DIR", "").strip()
+        people_export_dir = Path(people_export_raw) if people_export_raw else None
         fx_rates_raw = os.environ.get("IOU_LEDGER_FX_RATES_FILE", "").strip()
         fx_rates_file = Path(fx_rates_raw) if fx_rates_raw else None
         allowed = _split_csv(os.environ.get("IOU_LEDGER_ALLOWED_HOSTS", "127.0.0.1,localhost"))
@@ -88,6 +99,7 @@ class Settings:
         return cls(
             data_dir=data_dir,
             export_dir=export_dir,
+            people_export_dir=people_export_dir,
             fx_rates_file=fx_rates_file,
             public_url=os.environ.get("IOU_LEDGER_PUBLIC_URL", "http://127.0.0.1:8080").rstrip("/"),
             allowed_hosts=allowed or ("127.0.0.1", "localhost"),

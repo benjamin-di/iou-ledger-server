@@ -27,6 +27,8 @@ def _open_store(settings: Settings) -> LedgerStore:
     return LedgerStore(
         settings.db_path,
         settings.resolved_export_dir,
+        people_export_dir=settings.resolved_people_export_dir,
+        shared_party_id=(settings.shared_party[0] if settings.shared_party else None),
         cursor_secret=settings.cursor_secret,
     )
 
@@ -214,6 +216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             written: list[str] = []
             for gid in group_ids:
                 written.extend(str(p) for p in store.export_group(gid))
+            if not args.group and not group_ids:
+                store.export_people()
             print(json.dumps({"exported": written}))
             return 0
 

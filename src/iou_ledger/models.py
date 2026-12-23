@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -485,4 +486,129 @@ class IouExportV1(BaseModel):
                 )
             if cur not in self.minor_units:
                 raise ValueError(f"iou-export/1 missing minor_units for {cur}")
+        return self
+
+
+class PersonExportEntry(BaseModel):
+    """Strict zero-free-text entry in iou-person/1."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    id: str = Field(min_length=1)
+    date: str
+    currency: str
+    minor_units: int = Field(ge=0, le=6)
+    amount_minor: int = Field(gt=0)
+    owner_delta_minor: int
+    kind: Literal["opening", "expense", "settlement", "loan"]
+    deleted: bool
+    reverses_entry_id: str | None = None
+    fx_pair_id: str | None = None
+
+    @field_validator("date")
+    @classmethod
+    def _check_date(cls, value: str) -> str:
+        return validate_date(value)
+
+    @field_validator("currency")
+    @classmethod
+    def _check_currency(cls, value: str) -> str:
+        return validate_currency(value)
+
+
+def sanitize_export_group_name(value: str, *, fallback: str) -> str:
+    """Strip control/format characters, collapse whitespace, and cap at 120 chars."""
+    cleaned = "".join(
+        " " if ch.isspace() else ch
+        for ch in value
+        if ch.isspace() or unicodedata.category(ch) not in {"Cc", "Cf"}
+    )
+    collapsed = " ".join(cleaned.split())[:120]
+    return collapsed or fallback
+
+
+class PersonExportGroup(BaseModel):
+    """Strict zero-free-text group block in iou-person/1."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    group_id: str
+    group_name: str = Field(min_length=1, max_length=120)
+    history_complete: Literal[True] = True
+    balances: dict[str, int]
+    minor_units: dict[str, int]
+    entries: list[PersonExportEntry]
+
+    @field_validator("group_id")
+    @classmethod
+    def _check_group_id(cls, value: str) -> str:
+        return validate_group_id(value)
+
+    @field_validator("group_name")
+    @classmethod
+    def _check_group_name(cls, value: str) -> str:
+        if any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in value):
+            raise ValueError(
+                "iou-person/1 group_name must not contain control or format characters"
+            )
+        if value != value.strip():
+            raise ValueError("iou-person/1 group_name must be trimmed")
+        return value
+
+    @model_validator(mode="after")
+    def _check_reconciliation_invariant(self) -> PersonExportGroup:
+        for cur, mu in self.minor_units.items():
+            validate_currency(cur)
+            if not (0 <= mu <= 6):
+                raise ValueError(f"iou-person/1 invalid minor_units {mu} for {cur}")
+        currencies = set(self.balances.keys()) | {e.currency for e in self.entries if not e.deleted}
+        for cur in currencies:
+            validate_currency(cur)
+            expected = sum(
+                e.owner_delta_minor for e in self.entries if not e.deleted and e.currency == cur
+            )
+            actual = self.balances.get(cur, 0)
+            if expected != actual:
+                raise ValueError(
+                    f"iou-person/1 balance mismatch for {cur} in {self.group_id}: "
+                    f"sum={expected} != balance={actual}"
+                )
+            if cur not in self.minor_units:
+                raise ValueError(f"iou-person/1 missing minor_units for {cur} in {self.group_id}")
+        return self
+
+
+class IouPersonExportV1(BaseModel):
+    """Locked iou-person/1 schema: direct-member groups only, amounts only, zero free text."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_version: Literal["iou-person/1"] = Field(
+        default="iou-person/1", alias="schema", serialization_alias="schema"
+    )
+    exported_at: str
+    person_id: str
+    groups: list[PersonExportGroup]
+
+    @field_validator("exported_at")
+    @classmethod
+    def _check_exported_at(cls, value: str) -> str:
+        try:
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError as exc:
+            raise ValueError("exported_at must be UTC ISO YYYY-MM-DDTHH:MM:SSZ") from exc
+        return value
+
+    @field_validator("person_id")
+    @classmethod
+    def _check_person_id(cls, value: str) -> str:
+        return validate_person_id(value)
+
+    @model_validator(mode="after")
+    def _check_groups_sorted_and_unique(self) -> IouPersonExportV1:
+        group_ids = [g.group_id for g in self.groups]
+        if len(group_ids) != len(set(group_ids)):
+            raise ValueError("iou-person/1 duplicate group_id in groups")
+        if group_ids != sorted(group_ids):
+            raise ValueError("iou-person/1 groups must be sorted by group_id")
         return self

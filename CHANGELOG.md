@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0] - 2026-12-23
+
+### Added
+
+- Write atomic, zero-free-text per-person snapshots (`iou-person/1`) to `IOU_LEDGER_PEOPLE_EXPORT_DIR` (defaulting to `<data_dir>/people`) for direct, non-delegated group members so downstream personal accounting consumers can read each member's balances and entries without household or cross-person exposure.
+- Keep `people/` exports synchronized across writes, delegation changes (fail-closed before commit), stale snapshot pruning, CLI `export`, and periodic background refresh, with cross-process locking and directory-descriptor pinning.
+
+### Upgrade
+
+- Action required: None. `IOU_LEDGER_PEOPLE_EXPORT_DIR` defaults to `<data_dir>/people` and existing `iou-export/1` snapshots are unchanged.
+- Rollback: Compatible with 2.0.2. Rolling back stops refreshing `people/` snapshots without affecting the SQLite ledger or `exports/`.
+
 ## [2.0.2] - 2026-12-22
 
 ### Fixed
