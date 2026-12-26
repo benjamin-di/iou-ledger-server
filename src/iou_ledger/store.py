@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -130,6 +131,9 @@ CREATE TABLE IF NOT EXISTS entries (
 CREATE INDEX IF NOT EXISTS idx_entries_group_date
     ON entries (group_id, date DESC, created_at DESC, id DESC);
 
+CREATE INDEX IF NOT EXISTS idx_entries_active_group
+    ON entries (group_id) WHERE deleted = 0;
+
 CREATE TABLE IF NOT EXISTS entry_shares (
     entry_id TEXT NOT NULL,
     person_id TEXT NOT NULL,
@@ -186,6 +190,23 @@ CREATE TABLE IF NOT EXISTS notification_watermarks (
     PRIMARY KEY (person_id, group_id),
     FOREIGN KEY (group_id) REFERENCES groups(id)
 );
+
+CREATE TABLE IF NOT EXISTS pending_notifications (
+    person_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    previous_seq INTEGER NOT NULL,
+    end_seq INTEGER NOT NULL,
+    subject_id TEXT NOT NULL,
+    acting_party TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    request_body BLOB,
+    created_at TEXT NOT NULL,
+    blocked TEXT,
+    PRIMARY KEY (person_id, group_id),
+    FOREIGN KEY (person_id, group_id) REFERENCES notification_watermarks(person_id, group_id),
+    CHECK (end_seq > previous_seq AND (request_body IS NOT NULL OR blocked IS NOT NULL))
+);
 """
 
 
@@ -237,6 +258,17 @@ def _validate_people_export_dir(
     if p_res == d_res or d_res.is_relative_to(p_res):
         raise ValueError("people_export_dir must be a dedicated directory separate from data_dir")
     return people_export_dir
+
+
+@dataclass(frozen=True)
+class NotificationWindow:
+    group: GroupRecord
+    acting_party: str
+    watermark: int
+    events: list[EntryEventRecord]
+    entries: dict[str, EntryRecord]
+    balances: dict[str, int]
+    names: dict[str, str]
 
 
 class LedgerStore:
@@ -380,18 +412,27 @@ class LedgerStore:
     def get_display_names(self, person_ids: Sequence[str] | None = None) -> dict[str, str]:
         """Return a mapping of person_id -> display_name for stored people."""
         with self._connect() as conn:
-            if person_ids is None:
-                rows = conn.execute("SELECT person_id, display_name FROM people").fetchall()
-            else:
-                unique_ids = sorted(set(person_ids))
-                if not unique_ids:
-                    return {}
-                placeholders = ",".join("?" for _ in unique_ids)
-                rows = conn.execute(
+            return self._display_names(conn, person_ids)
+
+    @staticmethod
+    def _display_names(
+        conn: sqlite3.Connection, person_ids: Sequence[str] | None
+    ) -> dict[str, str]:
+        if person_ids is None:
+            return dict(conn.execute("SELECT person_id, display_name FROM people"))
+        ids = sorted(set(person_ids))
+        names: dict[str, str] = {}
+        limit = min(1000, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        for start in range(0, len(ids), limit):
+            batch = ids[start : start + limit]
+            placeholders = ",".join("?" for _ in batch)
+            names.update(
+                conn.execute(
                     f"SELECT person_id, display_name FROM people WHERE person_id IN ({placeholders})",
-                    unique_ids,
-                ).fetchall()
-        return {str(r["person_id"]): str(r["display_name"]) for r in rows}
+                    batch,
+                )
+            )
+        return names
 
     def list_people(self) -> list[tuple[str, str]]:
         """Return all known (person_id, display_name) pairs ordered by display name."""
@@ -715,16 +756,20 @@ class LedgerStore:
     def get_group(self, group_id: str) -> GroupRecord:
         gid = validate_group_id(group_id)
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM groups WHERE id = ?", (gid,)).fetchone()
-            if row is None:
-                raise LedgerError(ErrorCode.NOT_FOUND, "group not found")
-            members = [
-                str(r["person_id"])
-                for r in conn.execute(
-                    "SELECT person_id FROM group_members WHERE group_id = ? ORDER BY person_id",
-                    (gid,),
-                ).fetchall()
-            ]
+            return self._group(conn, gid)
+
+    @staticmethod
+    def _group(conn: sqlite3.Connection, gid: str) -> GroupRecord:
+        row = conn.execute("SELECT * FROM groups WHERE id = ?", (gid,)).fetchone()
+        if row is None:
+            raise LedgerError(ErrorCode.NOT_FOUND, "group not found")
+        members = [
+            str(r["person_id"])
+            for r in conn.execute(
+                "SELECT person_id FROM group_members WHERE group_id = ? ORDER BY person_id",
+                (gid,),
+            ).fetchall()
+        ]
         return GroupRecord(
             id=str(row["id"]),
             name=str(row["name"]),
@@ -738,14 +783,17 @@ class LedgerStore:
     def require_access(self, group_id: str, actor_person_id: str) -> tuple[GroupRecord, str]:
         """Authorize actor_person_id and return (group, acting_party_id)."""
         pid = validate_person_id(actor_person_id)
-        group = self.get_group(group_id)
-        if pid in group.members:
-            return (group, pid)
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT party_person_id FROM group_delegates WHERE group_id = ? AND actor_person_id = ?",
-                (group.id, pid),
-            ).fetchone()
+            return self._access(conn, validate_group_id(group_id), pid)
+
+    def _access(self, conn: sqlite3.Connection, gid: str, pid: str) -> tuple[GroupRecord, str]:
+        group = self._group(conn, gid)
+        if pid in group.members:
+            return group, pid
+        row = conn.execute(
+            "SELECT party_person_id FROM group_delegates WHERE group_id = ? AND actor_person_id = ?",
+            (group.id, pid),
+        ).fetchone()
         if row is not None:
             party = str(row["party_person_id"])
             if party in group.members:
@@ -817,8 +865,15 @@ class LedgerStore:
     def _hydrate_entries(
         self, conn: sqlite3.Connection, rows: list[sqlite3.Row]
     ) -> list[EntryRecord]:
-        if not rows:
-            return []
+        # Each share, revision and reversal query binds one parameter per entry.
+        batch_size = min(1000, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        entries: list[EntryRecord] = []
+        for start in range(0, len(rows), batch_size):
+            entries.extend(self._hydrate_batch(conn, rows[start : start + batch_size]))
+        return entries
+
+    @staticmethod
+    def _hydrate_batch(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[EntryRecord]:
         entry_ids = [str(r["id"]) for r in rows]
         placeholders = ",".join("?" for _ in entry_ids)
         share_rows = conn.execute(
@@ -899,6 +954,8 @@ class LedgerStore:
 
     def _all_entries_for_export(self, group_id: str) -> list[EntryRecord]:
         with self._connect() as conn:
+            # Keep entries and all detail batches on the same snapshot.
+            conn.execute("BEGIN")
             rows = conn.execute(
                 "SELECT * FROM entries WHERE group_id = ? ORDER BY date ASC, created_at ASC, rowid ASC",
                 (group_id,),
@@ -2230,20 +2287,8 @@ class LedgerStore:
 
     def running_balances(self, group_id: str, actor_person_id: str) -> dict[str, int]:
         """Return the caller's balance in each entry's currency right after that entry."""
-        group, acting_party = self.require_access(group_id, actor_person_id)
-        return self._running_balances(self._all_entries_for_export(group.id), acting_party)
-
-    @staticmethod
-    def _running_balances(entries: list[EntryRecord], acting_party: str) -> dict[str, int]:
-        totals: dict[str, int] = {}
-        after: dict[str, int] = {}
-        for entry in entries:
-            if not entry.deleted:
-                totals[entry.currency] = totals.get(entry.currency, 0) + entry.delta_for(
-                    acting_party
-                )
-                after[entry.id] = totals[entry.currency]
-        return after
+        _, running = self.balances_with_running(group_id, actor_person_id)
+        return running
 
     def statement_with_running(
         self, group_id: str, actor_person_id: str
@@ -2251,46 +2296,86 @@ class LedgerStore:
         """Pair each statement row with its balance from the same ordered entries."""
         entries = self.statement(group_id, actor_person_id)
         _, acting_party = self.require_access(group_id, actor_person_id)
-        return entries, self._running_balances(entries, acting_party)
+        totals: dict[str, int] = {}
+        after: dict[str, int] = {}
+        for entry in entries:
+            totals[entry.currency] = totals.get(entry.currency, 0) + entry.delta_for(acting_party)
+            after[entry.id] = totals[entry.currency]
+        return entries, after
 
     def balances_with_running(
         self, group_id: str, actor_person_id: str
     ) -> tuple[dict[str, Any], dict[str, int]]:
-        """Compute group totals and running balances from one full ledger read."""
-        balances, entries = self._balances_and_entries(group_id, actor_person_id)
-        _, acting_party = self.require_access(group_id, actor_person_id)
-        return balances, self._running_balances(entries, acting_party)
+        """Compute group totals and running balances from one ledger snapshot."""
+        running: dict[str, int] = {}
+        balances = self._balances(group_id, actor_person_id, running)
+        return balances, running
 
     def get_balances(self, group_id: str, actor_person_id: str) -> dict[str, Any]:
-        balances, _ = self._balances_and_entries(group_id, actor_person_id)
-        return balances
+        return self._balances(group_id, actor_person_id, None)
 
-    def _balances_and_entries(
-        self, group_id: str, actor_person_id: str
-    ) -> tuple[dict[str, Any], list[EntryRecord]]:
+    def _balances(
+        self, group_id: str, actor_person_id: str, running: dict[str, int] | None
+    ) -> dict[str, Any]:
         group, acting_party = self.require_access(group_id, actor_person_id)
-        entries = self._all_entries_for_export(group.id)
+        with self._connect() as conn:
+            conn.row_factory = None
+            conn.execute("BEGIN")
+            return self._snapshot_balances(conn, group, actor_person_id, acting_party, running)
+
+    @staticmethod
+    def _snapshot_balances(
+        conn: sqlite3.Connection,
+        group: GroupRecord,
+        actor_person_id: str,
+        acting_party: str,
+        running: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        # Aggregate in Python because credits and debits may exceed int64.
         per_member: dict[str, dict[str, int]] = {m: {} for m in group.members}
         currencies: dict[str, int] = {}
-        for entry in entries:
-            if entry.deleted:
-                continue
-            currencies[entry.currency] = entry.minor_units
-            for member in group.members:
-                delta = entry.delta_for(member)
-                per_member[member][entry.currency] = (
-                    per_member[member].get(entry.currency, 0) + delta
-                )
-        for member in group.members:
-            per_member[member] = dict(sorted(per_member[member].items()))
+        shares: dict[str, int] = {}
+        for eid, currency, person, owed in conn.execute(
+            """
+            SELECT e.id, e.currency, s.person_id, s.share_minor
+            FROM entries AS e JOIN entry_shares AS s ON s.entry_id = e.id
+            WHERE e.group_id = ? AND e.deleted = 0
+            """,
+            (group.id,),
+        ):
+            if person in per_member:
+                balances = per_member[person]
+                balances[currency] = balances.get(currency, 0) - owed
+            if running is not None and person == acting_party:
+                shares[eid] = owed
+
+        totals: dict[str, int] = {}
+        for eid, currency, units, payer, paid in conn.execute(
+            """
+            SELECT id, currency, minor_units, paid_by, amount_minor FROM entries
+            WHERE group_id = ? AND deleted = 0 ORDER BY date, created_at, rowid
+            """,
+            (group.id,),
+        ):
+            currencies[currency] = units
+            if payer in per_member:
+                balances = per_member[payer]
+                balances[currency] = balances.get(currency, 0) + paid
+            if running is not None:
+                credit = paid if payer == acting_party else 0
+                totals[currency] = totals.get(currency, 0) + credit - shares.pop(eid, 0)
+                running[eid] = totals[currency]
+        currencies = dict(sorted(currencies.items()))
+        for member, balances in per_member.items():
+            per_member[member] = {cur: balances.get(cur, 0) for cur in currencies}
         return {
             "group_id": group.id,
             "person_id": actor_person_id,
             "acting_as": acting_party,
-            "balances": per_member.get(acting_party, {}),
+            "balances": per_member[acting_party],
             "member_balances": per_member,
-            "minor_units": dict(sorted(currencies.items())),
-        }, entries
+            "minor_units": currencies,
+        }
 
     def list_events(
         self,
@@ -2336,18 +2421,6 @@ class LedgerStore:
             ).fetchone()
         return int(row["max_seq"]) if row is not None else 0
 
-    def has_pending_notifications(self) -> bool:
-        """Legacy writers must respect both retryable and blocked delivery ranges."""
-        with self._connect() as conn:
-            conn.execute("BEGIN")
-            if not conn.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_notifications'"
-            ).fetchone():
-                return False
-            return (
-                conn.execute("SELECT 1 FROM pending_notifications LIMIT 1").fetchone() is not None
-            )
-
     def get_notification_watermark(self, person_id: str, group_id: str) -> int | None:
         pid = validate_person_id(person_id)
         gid = validate_group_id(group_id)
@@ -2374,37 +2447,46 @@ class LedgerStore:
                 (pid, gid, int(last_seq), now),
             )
 
-    def list_events_after(self, group_id: str, after_seq: int) -> list[EntryEventRecord]:
-        gid = validate_group_id(group_id)
+    def notification_window(self, person_id: str, group_id: str) -> NotificationWindow | None:
+        """Read one consistent catch-up window, including amounts and delegated balances."""
+        pid, gid = validate_person_id(person_id), validate_group_id(group_id)
         with self._connect() as conn:
+            conn.execute("BEGIN")
+            group, party = self._access(conn, gid, pid)
+            row = conn.execute(
+                "SELECT last_seq FROM notification_watermarks WHERE person_id=? AND group_id=?",
+                (pid, gid),
+            ).fetchone()
+            if row is None:
+                return None
+            watermark = int(row[0])
+            events = [
+                EntryEventRecord.model_validate(dict(r))
+                for r in conn.execute(
+                    "SELECT * FROM entry_events WHERE group_id=? AND seq>? ORDER BY seq",
+                    (gid, watermark),
+                )
+            ]
+            if not events:
+                return None
+            if all(e.actor_person_id == pid for e in events):
+                return NotificationWindow(group, party, watermark, events, {}, {}, {})
+            # Sorting ID batches independently can swap conversion legs. Order once
+            # across the entire snapshot and bound only the detail lookups.
             rows = conn.execute(
-                "SELECT * FROM entry_events WHERE group_id = ? AND seq > ? ORDER BY seq ASC",
-                (gid, int(after_seq)),
+                """
+                SELECT * FROM entries WHERE group_id=?1 AND id IN (
+                    SELECT DISTINCT entry_id FROM entry_events
+                    WHERE group_id=?1 AND seq>?2 AND seq<=?3 AND actor_person_id<>?4
+                ) ORDER BY rowid
+                """,
+                (gid, watermark, events[-1].seq, pid),
             ).fetchall()
-        return [
-            EntryEventRecord(
-                seq=int(r["seq"]),
-                event_id=str(r["event_id"]),
-                group_id=str(r["group_id"]),
-                entry_id=str(r["entry_id"]),
-                action=str(r["action"]),
-                actor_person_id=str(r["actor_person_id"]),
-                payload_json=str(r["payload_json"]),
-                created_at=str(r["created_at"]),
-            )
-            for r in rows
-        ]
-
-    def get_entries_by_ids(self, group_id: str, entry_ids: Sequence[str]) -> dict[str, EntryRecord]:
-        gid = validate_group_id(group_id)
-        unique_ids = sorted(set(entry_ids))
-        if not unique_ids:
-            return {}
-        placeholders = ",".join("?" for _ in unique_ids)
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM entries WHERE group_id = ? AND id IN ({placeholders}) ORDER BY rowid ASC",
-                [gid, *unique_ids],
-            ).fetchall()
-            entries = self._hydrate_entries(conn, rows)
-        return {entry.id: entry for entry in entries}
+            entries = {e.id: e for e in self._hydrate_entries(conn, rows)}
+            del rows
+            people = {pid, party, *group.members}
+            people.update(e.actor_person_id for e in events if e.actor_person_id != pid)
+            people.update(e.paid_by for e in entries.values())
+            names = self._display_names(conn, sorted(people))
+            balances = self._snapshot_balances(conn, group, pid, party)["balances"]
+            return NotificationWindow(group, party, watermark, events, entries, balances, names)

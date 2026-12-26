@@ -40,7 +40,7 @@ and token rotation in one place.
 
 ## Architecture
 
-- **Storage (`store.py`)**: SQLite in WAL mode with `foreign_keys=ON`. Tables: `groups`, `group_members`, `group_delegates`, `people`, `standalone_tokens`, `entries`, `entry_shares`, `entry_events`, `notification_watermarks`, and the retired, unread `attachments`, which backups and older releases still expect. SQLite triggers reject `UPDATE` and `DELETE` on `entry_events`.
+- **Storage (`store.py`)**: SQLite in WAL mode with `foreign_keys=ON`. Tables: `groups`, `group_members`, `group_delegates`, `people`, `standalone_tokens`, `entries`, `entry_shares`, `entry_events`, `notification_watermarks`, `pending_notifications`, and the retired, unread `attachments`, which backups and older releases still expect. SQLite triggers reject `UPDATE` and `DELETE` on `entry_events`.
 - **Exact money math (`models.py`)**: Every entry stores `currency` (3-letter ISO-4217), `minor_units` (e.g., 2 for `EUR`/`USD`/`GBP`/`CHF`/`HKD`, 0 for `JPY`), and positive integer `amount_minor`. Each entry's `entry_shares` sum exactly to `amount_minor`. For any person `p` and entry `e`:
   `delta(p, e) = (e.amount_minor if e.paid_by == p else 0) - sum(s.share_minor for s in e.shares if s.person_id == p)`.
 - **Corrections**: `edit` changes an entry in place and stores complete before and after values in its event. `reverse` adds a linked settlement dated when the debt ended, so earlier balances stay as they were; a partial unique index allows one active reversal per entry. Deleting is for entries that never should have existed. Changing the money of, or deleting, an entry someone else recorded requires a reason. The money of conversions, reversals and reversed entries cannot change; their description and document link can, and so can the notes except on a conversion, where they hold the rate.
@@ -53,6 +53,16 @@ and token rotation in one place.
 - **MCP server (`mcp_server.py`, `results.py`)**: FastMCP 4 stateless streamable HTTP with `host_origin_protection=True`, closed error envelopes (`mask_error_details=True`), lean input schemas (no root `oneOf`/`anyOf`/`allOf`), 5 read tools and 9 write tools.
 - **Web UI (`web.py`, `templates.py`)**: Separate Starlette ASGI app on its own port using `signin-window[oidc]` `BrowserAuth`, and CSRF tokens on all POST forms. `web.py` authorizes and parses, `group_pages.py` and `templates.py` render, `web_assets.py` holds the CSS and script.
 
-## Downgrading the notifier
+## Recovering notification delivery
 
-The notifier runs inside `iou-ledger serve`. Stop the current server before changing versions. Do not run two versions against one database. When a newer version has left any pending or blocked delivery, 2.2.1 keeps ledger reads and writes available and pauses all notifications. Resume the newer version to recover those deliveries. Never remove pending rows or downgrade further to 2.2.0 on such a database.
+The optional publisher keeps at most one request per subscriber and group in the ledger database. This additive table starts empty. Its contents are private, like the ledger itself. Exports exclude pending messages. The stored request contains the recipient and rendered digest. It excludes transport credentials.
+
+A poll reads one consistent event window. If the complete JSON would exceed 5 MiB, both formats identify the number of updates shown, keep the full count and balances, and direct the reader to the group. The producer reserves those exact bytes before sending. A lost acknowledgement retries the same request and item key, even if later events arrive. Deduplication depends on the receiver retaining the original run. A confirmed run advances the watermark and clears the reservation in the same transaction. A suppressed run counts separately. Confirmation does not guarantee mail delivery.
+
+Check the aggregate pending count, blocked count, pending bytes and age of the oldest pending request in the notifier logs. A transient failure retries on the next eligible poll. A permanent rejection or malformed acknowledgement holds the range. If access, recipient or destination changes, the producer discards the private body and retains a blocked range. Never forward an old request to another recipient or use a new key to bypass a block.
+
+The notifier runs inside `iou-ledger serve`. Install 2.2.1 before upgrading. Stop the running server before starting a different version. Never run two versions against one database. To disable notifications entirely, unset `IOU_LEDGER_BRIEFS_URL` or `IOU_LEDGER_BRIEFS_TOKEN` before starting the server.
+
+Roll back only to 2.2.1. It checks for outstanding deliveries at the start of every poll and pauses all notifications while any row remains. Ledger reads, writes and exports stay available. Check `SELECT COUNT(*) FROM pending_notifications` using a read-only connection. Leave the table in place. Never downgrade further to 2.2.0 because it ignores pending and blocked deliveries.
+
+Resume on 2.3.0 to drain retryable rows. For a blocked range, reconcile the original item key and recipient with the receiver's stored run and current access before any repair. If acceptance is uncertain, keep the range blocked. Never delete the reservation or advance the watermark to force progress.

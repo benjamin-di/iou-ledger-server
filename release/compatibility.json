@@ -1,14 +1,24 @@
 {
   "schema": 1,
-  "version": "2.2.1",
+  "version": "2.3.0",
   "state": {
-    "change": "none",
+    "change": "compatible",
     "from": "iou-ledger sqlite 2.0 with loan, evidence_url and reverses_entry_id",
-    "to": "iou-ledger sqlite 2.0 with loan, evidence_url and reverses_entry_id"
+    "to": "iou-ledger sqlite 2.3.0 with pending_notifications",
+    "rollback_versions": [
+      "2.2.1"
+    ]
   },
   "configuration": {
     "change": "none",
     "from": null,
     "to": null
+  },
+  "rollback_check": {
+    "command": [
+      "make",
+      "rollback-check"
+    ],
+    "receipt": ".artifacts/rollback-check.json"
   }
 }

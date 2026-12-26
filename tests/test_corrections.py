@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -696,7 +697,7 @@ async def test_new_group_form_keeps_what_was_typed(tmp_path: Path) -> None:
         assert kept in page.text
 
 
-async def test_group_and_csv_read_the_full_ledger_once_per_request(
+async def test_only_csv_loads_the_full_ledger_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings, store = _setup(tmp_path)
@@ -717,7 +718,7 @@ async def test_group_and_csv_read_the_full_ledger_once_per_request(
     page = await browser.get("/groups/duo?q=Snacks")
     assert page.status_code == 200
     assert "Balance -EUR 30.00" in page.text
-    assert loads == ["duo"]
+    assert loads == []
 
     response = await browser.get("/groups/duo/statement.csv")
     rows = list(csv.DictReader(io.StringIO(response.text.removeprefix("\ufeff"))))
@@ -726,7 +727,28 @@ async def test_group_and_csv_read_the_full_ledger_once_per_request(
         ("USD", "-50.00"),
         ("EUR", "-30.00"),
     ]
-    assert loads == ["duo", "duo"]
+    assert loads == ["duo"]
+
+
+async def test_csv_statement_spans_sql_variable_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, store = _setup(tmp_path)
+    entries = [_add(store, date=f"2026-09-{i:02}") for i in range(1, 8)]
+    connect = store._connect
+
+    def limited_connection() -> sqlite3.Connection:
+        conn = connect()
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", limited_connection)
+    response = await _Browser(settings, store).get("/groups/duo/statement.csv")
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.text.removeprefix("\ufeff"))))
+    assert [(row["Entry"], row["Balance"]) for row in rows] == [
+        (entry.id, f"{50 * i}.00") for i, entry in enumerate(entries, 1)
+    ]
 
 
 async def test_csv_statement_reconciles_and_neutralises_formulas(tmp_path: Path) -> None:

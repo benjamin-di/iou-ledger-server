@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,9 +25,10 @@ from .models import (
     format_money,
     validate_person_id,
 )
+from .notification_queue import NotificationQueue, Recipient, Request
 from .results import LedgerError
 from .settings import Settings
-from .store import LedgerStore
+from .store import LedgerStore, NotificationWindow
 
 logger = logging.getLogger("iou_ledger.notifier")
 
@@ -124,6 +126,7 @@ def _edit_effect(event: EntryEventRecord, party: str) -> tuple[int, int]:
 def _affects_party(
     event: EntryEventRecord,
     entries_by_id: dict[str, EntryRecord],
+    legs_by_pair: dict[str, list[EntryRecord]],
     acting_party: str,
 ) -> bool:
     """Return True when the event concerns money that changes acting_party's balance."""
@@ -134,7 +137,7 @@ def _affects_party(
     if event.action == "edit":
         return bool(MONEY_FIELDS & set(event.changes)) and any(_edit_effect(event, acting_party))
     if entry.fx_pair_id:
-        legs = [e for e in entries_by_id.values() if e.fx_pair_id == entry.fx_pair_id]
+        legs = legs_by_pair[entry.fx_pair_id]
         return any(leg.delta_for(acting_party) != 0 for leg in legs)
     return entry.delta_for(acting_party) != 0
 
@@ -142,6 +145,7 @@ def _affects_party(
 def _build_digest_items(
     other_events: list[EntryEventRecord],
     entries_by_id: dict[str, EntryRecord],
+    legs_by_pair: dict[str, list[EntryRecord]],
     acting_party: str,
     names: dict[str, str],
     *,
@@ -199,8 +203,7 @@ def _build_digest_items(
             if fx_key in seen_fx_actions:
                 continue
             seen_fx_actions.add(fx_key)
-            # entries_by_id is ordered by SQLite entries.rowid ASC (from_leg first, to_leg second).
-            legs = [e for e in entries_by_id.values() if e.fx_pair_id == entry.fx_pair_id]
+            legs = legs_by_pair[entry.fx_pair_id]
             if len(legs) == 2:
                 leg_a, leg_b = legs
                 amt_text = (
@@ -435,6 +438,20 @@ def _render_subject(
     return _sanitize_header_text(raw)
 
 
+# Signal Briefs checks the entire UTF-8 JSON envelope, including Markdown and metadata.
+_MAX_PUBLISH_BYTES = 5 * 1024 * 1024
+
+
+class _DigestTooLarge(ValueError):
+    pass
+
+
+def _group_url(public_url: str, group: GroupRecord) -> str:
+    if public_url.startswith(("https://", "http://")):
+        return f"{public_url.rstrip('/')}/groups/{group.id}"
+    return ""
+
+
 def _render_email(
     *,
     group: GroupRecord,
@@ -444,9 +461,11 @@ def _render_email(
     recipient_person_id: str,
     names: dict[str, str],
     public_url: str,
+    preview: int | None = None,
 ) -> tuple[str, str, str, dict[str, Any]]:
     subject = _render_subject(group, items, names)
-    group_url = f"{public_url.rstrip('/')}/groups/{group.id}"
+    group_url = _group_url(public_url, group)
+    shown = items if preview is None else items[:preview]
 
     bal_lines_html: list[str] = []
     bal_lines_md: list[str] = []
@@ -492,8 +511,16 @@ def _render_email(
 
     sec_html_parts: list[str] = []
     sec_md_parts: list[str] = []
+    if preview is not None:
+        notice = f"Showing {len(shown)} of {len(items)} updates"
+        sec_html_parts.append(f"<p><strong>{notice}</strong></p>")
+        sec_md_parts.append(f"**{notice}**")
+        if not group_url:
+            sec_html_parts.append("<p>Open the group in Split for details.</p>")
+
+    remaining = _MAX_PUBLISH_BYTES
     for cat_key, heading in sections:
-        cat_items = [it for it in items if it.category == cat_key]
+        cat_items = [it for it in shown if it.category == cat_key]
         if not cat_items:
             continue
         rows_html: list[str] = []
@@ -520,6 +547,11 @@ def _render_email(
             sec_md_parts.append(
                 f"- **{it.date}** {it.title} — {it.detail} ({it.amount_text}{delta_md})"
             )
+            # These rows alone give a lower bound. Stop before building an
+            # unbounded digest, then check the exact serialized request below.
+            remaining -= len(rows_html[-1].encode()) + len(sec_md_parts[-1].encode())
+            if remaining < 0:
+                raise _DigestTooLarge
         sec_html_parts.append(
             f'<h3 class="rule" style="margin:22px 0 8px 0;font-size:13px;font-weight:700;'
             f"border-bottom:1px solid #dce1e5;padding-bottom:5px;"
@@ -554,9 +586,77 @@ def _render_email(
         + delegate_note_md
         + "\n"
         + "\n".join(sec_md_parts)
-        + f"\n\nOpen in Split: {group_url}\n"
+        + (
+            f"\n\nOpen in Split: {group_url}\n"
+            if group_url
+            else "\n\nOpen the group in Split for details.\n"
+        )
     )
     return subject, body_html, rendered_md, header
+
+
+def _render_request(
+    *,
+    group: GroupRecord,
+    items: list[_DigestItem],
+    balances: dict[str, int],
+    acting_party: str,
+    recipient_person_id: str,
+    names: dict[str, str],
+    public_url: str,
+    person_sub: str,
+    item_key: str,
+) -> bytes:
+    """Serialize once for persistence and transmission, preserving whole digest items."""
+    group_url = _group_url(public_url, group)
+    count = len(items)
+    summary = f"{count} {'update' if count == 1 else 'updates'}"
+    preview: int | None = None
+    while True:
+        try:
+            subject, body_html, rendered_md, header = _render_email(
+                group=group,
+                items=items,
+                balances=balances,
+                acting_party=acting_party,
+                recipient_person_id=recipient_person_id,
+                names=names,
+                public_url=public_url,
+                preview=preview,
+            )
+        except _DigestTooLarge:
+            pass
+        else:
+            payload = {
+                "person_sub": person_sub,
+                "item_key": item_key,
+                "subject": subject,
+                "body_html": body_html,
+                "header": header,
+                "rendered_md": rendered_md,
+                "n_new": count,
+                "deliver": True,
+                "producer": {
+                    "service": BUILD.service,
+                    "version": BUILD.version,
+                    "source_revision": BUILD.source_revision,
+                },
+                "footer": {
+                    "scope_summary": f"{group.name} · {summary}" if group.name else summary,
+                    "extra_links": [{"label": "Open in Split", "url": group_url}]
+                    if group_url
+                    else [],
+                },
+            }
+            data = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode()
+            if len(data) <= _MAX_PUBLISH_BYTES:
+                return data
+        if preview == 0:
+            raise _DigestTooLarge("Notification summary exceeds the publish limit")
+        # Bound additional attempts even if the summary itself is too large.
+        preview = min(50, count - 1) if preview is None else preview // 2
 
 
 def render_sample_email(public_url: str) -> tuple[str, str, dict[str, Any]]:
@@ -602,6 +702,10 @@ def render_sample_email(public_url: str) -> tuple[str, str, dict[str, Any]]:
     return subject, body_html, header
 
 
+class _SubscriberChanged(Exception):
+    """The initial group list no longer belongs to an active subscriber."""
+
+
 class SplitNotifier:
     """Polls entry_events and publishes coalesced per-person updates to an external brief server."""
 
@@ -615,6 +719,11 @@ class SplitNotifier:
     ) -> None:
         self._settings = settings
         self._store = store
+        self._queue = NotificationQueue(store)
+        # Bind retries to the original server and brief without storing URL credentials.
+        self._destination = hashlib.sha256(
+            f"{settings.briefs_url.rstrip('/')}/{settings.briefs_slug}".encode()
+        ).hexdigest()
         self._transport = transport
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
 
@@ -641,65 +750,91 @@ class SplitNotifier:
         resp.raise_for_status()
         body = resp.json()
         subs = body.get("subscribers") if isinstance(body, dict) else None
-        if not isinstance(subs, list):
-            return []
-        return [s for s in subs if isinstance(s, dict)]
+        if not isinstance(subs, list) or any(not isinstance(sub, dict) for sub in subs):
+            raise ValueError("invalid subscriber response")
+        return subs
 
-    async def _publish(
-        self,
-        client: httpx.AsyncClient,
-        *,
-        person_sub: str,
-        item_key: str,
-        subject: str,
-        body_html: str,
-        header: dict[str, Any],
-        rendered_md: str,
-        n_new: int,
-        group_name: str = "",
-        group_url: str = "",
-    ) -> str:
-        slug = self._settings.briefs_slug
-        n_count = max(1, int(n_new))
-        scope = (
-            f"{group_name} · {n_count} {'update' if n_count == 1 else 'updates'}"
-            if group_name
-            else f"{n_count} {'update' if n_count == 1 else 'updates'}"
+    @staticmethod
+    def _audience(subscribers: list[dict[str, Any]]) -> dict[str, str]:
+        identities: dict[str, str] = {}
+        for sub in subscribers:
+            pid, subject = sub.get("person_id"), sub.get("person_sub")
+            # A malformed roster is not evidence that a subscriber opted out.
+            if (
+                not isinstance(pid, str)
+                or not isinstance(subject, str)
+                or not subject.strip()
+                or not isinstance(sub.get("enabled", True), bool)
+                or ("eligible" in sub and not isinstance(sub["eligible"], bool))
+            ):
+                raise ValueError("invalid subscriber identity or status")
+            if not pid.strip():
+                continue  # Some subscriptions have no linked ledger identity.
+            pid = pid.strip()
+            if pid in identities:
+                raise ValueError("ambiguous subscriber mapping")
+            if sub.get("enabled", True) is True:
+                identities[pid] = subject.strip()
+        return identities
+
+    @staticmethod
+    def _suppressed(sub: dict[str, Any], now: datetime) -> bool:
+        eligible = sub.get("eligible")
+        return not eligible if isinstance(eligible, bool) else _is_suppressed_by_prefs(sub, now)
+
+    async def _deliver(
+        self, client: httpx.AsyncClient, recipient: Recipient, stats: dict[str, int]
+    ) -> None:
+        # Rendering or a prior failed attempt may have outlived a subscription.
+        now = self._now_fn()
+        subscribers = await self._fetch_subscribers(client, now_utc=now)
+        active = self._audience(subscribers)
+        if active.get(recipient.person) != recipient.subject:
+            await asyncio.to_thread(self._queue.reconcile, active, self._destination)
+            raise _SubscriberChanged
+        sub = next(
+            s
+            for s in subscribers
+            if str(s.get("person_id")).strip() == recipient.person
+            and s.get("enabled", True) is True
         )
-        extra_links = (
-            [{"label": "Open in Split", "url": group_url}]
-            if group_url.startswith(("http://", "https://"))
-            else []
-        )
-        payload = {
-            "person_sub": person_sub,
-            "item_key": item_key,
-            "subject": subject,
-            "body_html": body_html,
-            "header": header,
-            "rendered_md": rendered_md,
-            "n_new": n_count,
-            "deliver": True,
-            "producer": {
-                "service": BUILD.service,
-                "version": BUILD.version,
-                "source_revision": BUILD.source_revision,
-            },
-            "footer": {
-                "scope_summary": scope,
-                "extra_links": extra_links,
-            },
-        }
-        resp = await client.post(
-            f"/internal/external/{slug}/publish",
-            json=payload,
+        if self._suppressed(sub, now):
+            stats["skipped"] += 1
+            return
+        request = await asyncio.to_thread(self._queue.for_send, recipient)
+        if request is None:
+            return
+        response = await client.post(
+            f"/internal/external/{self._settings.briefs_slug}/publish",
+            content=request.body,
             headers={"Content-Type": "application/json"},
         )
-        resp.raise_for_status()
-        body = resp.json()
-        if not isinstance(body, dict) or body.get("ok") is not True or not body.get("run_id"):
-            raise RuntimeError(f"publish not confirmed: {body}")
-        return str(body["run_id"])
+        if response.status_code in (408, 429) or response.status_code >= 500:
+            response.raise_for_status()
+        failure = None
+        if not response.is_success:
+            failure = f"http_{response.status_code}"
+        else:
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if (
+                not isinstance(data, dict)
+                or data.get("ok") is not True
+                or not isinstance(data.get("run_id"), str)
+                or not data["run_id"].strip()
+            ):
+                failure = "invalid_receipt"
+        accepted = await asyncio.to_thread(self._queue.finish, recipient, request, failure=failure)
+        if failure:
+            logger.warning("notifier.publish_blocked reason=%s", failure)
+            stats["errors"] += 1
+        elif accepted:
+            if data.get("delivery_state") == "suppressed":
+                stats["suppressed"] += 1
+            else:
+                stats["published"] += 1
 
     async def publish_sample(self) -> bool:
         """Best-effort push of a synthetic sample preview to Signal Briefs."""
@@ -708,8 +843,6 @@ class SplitNotifier:
         slug = self._settings.briefs_slug
         subject, body_html, header = render_sample_email(self._settings.public_url)
         try:
-            if await asyncio.to_thread(self._store.has_pending_notifications):
-                return False
             async with self._client() as client:
                 resp = await client.put(
                     f"/internal/external/{slug}/sample",
@@ -748,122 +881,81 @@ class SplitNotifier:
             or total_elapsed >= self._settings.notify_max_wait_seconds
         )
 
-    async def _process_group(
-        self,
-        client: httpx.AsyncClient,
-        *,
-        person_id: str,
-        person_sub: str,
-        group: GroupRecord,
-        suppressed: bool,
-        now_utc: datetime,
-        stats: dict[str, int],
-    ) -> None:
-        watermark = await asyncio.to_thread(
-            self._store.get_notification_watermark, person_id, group.id
-        )
-        if watermark is None:
-            # Always seed first-time subscribers before checking pause/weekday suppression
-            # so events arriving during an initial pause are queued rather than dropped.
-            max_seq = await asyncio.to_thread(self._store.max_event_seq, group.id)
-            await asyncio.to_thread(
-                self._store.set_notification_watermark, person_id, group.id, max_seq
-            )
-            stats["seeded"] += 1
-            return
-
-        if suppressed:
-            stats["skipped"] += 1
-            return
-
-        events = await asyncio.to_thread(self._store.list_events_after, group.id, watermark)
-        if not events:
-            return
-        max_seq = events[-1].seq
-        other_events = [e for e in events if e.actor_person_id != person_id]
-        if not other_events:
-            await asyncio.to_thread(
-                self._store.set_notification_watermark, person_id, group.id, max_seq
-            )
-            return
-
-        entry_ids = [e.entry_id for e in other_events]
-        entries_by_id = await asyncio.to_thread(self._store.get_entries_by_ids, group.id, entry_ids)
-
-        bal_info = await asyncio.to_thread(self._store.get_balances, group.id, person_id)
-        acting_party = str(bal_info["acting_as"])
-        balances: dict[str, int] = dict(bal_info["balances"])
+    def _prepare(self, recipient: Recipient, window: NotificationWindow, now_utc: datetime) -> bool:
+        """Reserve the complete digest or consume an irrelevant window. False means debounce."""
+        group, acting_party = window.group, window.acting_party
+        events, entries_by_id = window.events, window.entries
+        other_events = [e for e in events if e.actor_person_id != recipient.person]
+        # Preserve entries.rowid order (from leg, then to leg) even when event order differs.
+        legs_by_pair: dict[str, list[EntryRecord]] = {}
+        for leg in entries_by_id.values():
+            if leg.fx_pair_id:
+                legs_by_pair.setdefault(leg.fx_pair_id, []).append(leg)
 
         # An entry someone else created in this batch is news in its final state only.
         created_here = {e.entry_id for e in other_events if e.action == "create"}
         relevant_events = [
             e
             for e in other_events
-            if _affects_party(e, entries_by_id, acting_party)
+            if _affects_party(e, entries_by_id, legs_by_pair, acting_party)
             and not (e.action == "edit" and e.entry_id in created_here)
         ]
-        if not relevant_events:
-            await asyncio.to_thread(
-                self._store.set_notification_watermark, person_id, group.id, max_seq
-            )
-            return
-
-        if not self._should_flush(relevant_events, entries_by_id, now_utc):
-            stats["deferred"] += 1
-            return
-
-        involved_people = {acting_party, person_id, *group.members}
-        for ev in relevant_events:
-            involved_people.add(ev.actor_person_id)
-            entry = entries_by_id.get(ev.entry_id)
-            if entry is not None:
-                involved_people.add(entry.paid_by)
-        names = await asyncio.to_thread(self._store.get_display_names, sorted(involved_people))
-
+        if relevant_events and not self._should_flush(relevant_events, entries_by_id, now_utc):
+            return False
         items = _build_digest_items(
             relevant_events,
             entries_by_id,
+            legs_by_pair,
             acting_party,
-            names,
+            window.names,
             all_events=events,
         )
-        if not items:
-            await asyncio.to_thread(
-                self._store.set_notification_watermark, person_id, group.id, max_seq
+        request = None
+        if items:
+            key = _make_item_key(group.id, relevant_events[0].seq, events[-1].seq)
+            body = _render_request(
+                group=group,
+                items=items,
+                balances=window.balances,
+                acting_party=acting_party,
+                recipient_person_id=recipient.person,
+                names=window.names,
+                public_url=self._settings.public_url,
+                person_sub=recipient.subject,
+                item_key=key,
             )
-            return
+            request = Request(key, body)
+        self._queue.reserve(recipient, window, request)
+        return True
 
-        subject, body_html, rendered_md, header = _render_email(
-            group=group,
-            items=items,
-            balances=balances,
-            acting_party=acting_party,
-            recipient_person_id=person_id,
-            names=names,
-            public_url=self._settings.public_url,
-        )
-        item_key = _make_item_key(group.id, relevant_events[0].seq, max_seq)
-        group_url = (
-            f"{self._settings.public_url.rstrip('/')}/groups/{group.id}"
-            if self._settings.public_url
-            else ""
-        )
-        await self._publish(
-            client,
-            person_sub=person_sub,
-            item_key=item_key,
-            subject=subject,
-            body_html=body_html,
-            header=header,
-            rendered_md=rendered_md,
-            n_new=len(items),
-            group_name=group.name,
-            group_url=group_url,
-        )
-        await asyncio.to_thread(
-            self._store.set_notification_watermark, person_id, group.id, max_seq
-        )
-        stats["published"] += 1
+    async def _process_group(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        recipient: Recipient,
+        suppressed: bool,
+        now_utc: datetime,
+        stats: dict[str, int],
+    ) -> None:
+        if await asyncio.to_thread(self._queue.seed, recipient):
+            stats["seeded"] += 1
+            return
+        if suppressed:
+            stats["skipped"] += 1
+            return
+        state = await asyncio.to_thread(self._queue.state, recipient)
+        if state == "blocked":
+            return
+        if state == "empty":
+            window = await asyncio.to_thread(self._store.notification_window, *recipient.key)
+            if window is None:
+                return
+            if not await asyncio.to_thread(self._prepare, recipient, window, now_utc):
+                stats["deferred"] += 1
+                return
+            if await asyncio.to_thread(self._queue.state, recipient) != "ready":
+                return
+        await self._deliver(client, recipient, stats)
 
     async def run_once(self) -> dict[str, int]:
         """Run one poll-and-publish pass across all active subscribers."""
@@ -871,15 +963,12 @@ class SplitNotifier:
             "subscribers": 0,
             "seeded": 0,
             "published": 0,
+            "suppressed": 0,
             "deferred": 0,
             "skipped": 0,
             "errors": 0,
         }
         if not self._settings.notifications_enabled:
-            return stats
-        if await asyncio.to_thread(self._store.has_pending_notifications):
-            logger.warning("notifier.paused outstanding deliveries require a newer server")
-            stats["skipped"] = 1
             return stats
 
         now_utc = self._now_fn()
@@ -887,10 +976,11 @@ class SplitNotifier:
             subscribers = await self._fetch_subscribers(client, now_utc=now_utc)
             stats["subscribers"] = len(subscribers)
 
+            active = self._audience(subscribers)
+            await asyncio.to_thread(self._queue.reconcile, active, self._destination)
             for sub in subscribers:
-                person_sub = str(sub.get("person_sub") or "").strip()
                 raw_pid = str(sub.get("person_id") or "").strip()
-                if not person_sub or not raw_pid:
+                if raw_pid not in active or sub.get("enabled", True) is not True:
                     stats["skipped"] += 1
                     continue
                 try:
@@ -898,18 +988,11 @@ class SplitNotifier:
                 except LedgerError:
                     stats["skipped"] += 1
                     continue
-
-                eligible = sub.get("eligible")
-                if isinstance(eligible, bool):
-                    suppressed = not eligible
-                else:
-                    suppressed = _is_suppressed_by_prefs(sub, now_utc)
+                suppressed = self._suppressed(sub, now_utc)
                 try:
                     groups = await asyncio.to_thread(self._store.list_groups_for_person, person_id)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "notifier.list_groups_failed person_id=%s err=%s", person_id, exc
-                    )
+                    logger.warning("notifier.list_groups_failed error=%s", type(exc).__name__)
                     stats["errors"] += 1
                     continue
 
@@ -917,22 +1000,27 @@ class SplitNotifier:
                     try:
                         await self._process_group(
                             client,
-                            person_id=person_id,
-                            person_sub=person_sub,
-                            group=group,
+                            recipient=Recipient(
+                                person_id, group.id, active[raw_pid], self._destination
+                            ),
                             suppressed=suppressed,
                             now_utc=now_utc,
                             stats=stats,
                         )
+                    except _SubscriberChanged:
+                        # Avoid reserving any more groups from the stale roster.
+                        stats["skipped"] += 1
+                        break
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "notifier.group_failed person_id=%s group_id=%s err=%s",
-                            person_id,
-                            group.id,
-                            exc,
+                        reason = (
+                            f"http_{exc.response.status_code}"
+                            if isinstance(exc, httpx.HTTPStatusError)
+                            else type(exc).__name__
                         )
+                        logger.warning("notifier.group_failed error=%s", reason)
                         stats["errors"] += 1
 
+        stats.update(await asyncio.to_thread(self._queue.metrics))
         return stats
 
     async def serve_forever(self, stop_event: asyncio.Event) -> None:
@@ -948,10 +1036,16 @@ class SplitNotifier:
         while not stop_event.is_set():
             try:
                 stats = await self.run_once()
-                if stats["published"] or stats["seeded"] or stats["errors"]:
+                if (
+                    stats["published"]
+                    or stats["seeded"]
+                    or stats["errors"]
+                    or stats["suppressed"]
+                    or stats.get("pending")
+                ):
                     logger.info("notifier.tick %s", stats)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("notifier.tick_failed err=%s", exc)
+                logger.warning("notifier.tick_failed error=%s", type(exc).__name__)
             try:
                 await asyncio.wait_for(
                     stop_event.wait(), timeout=self._settings.notify_poll_seconds

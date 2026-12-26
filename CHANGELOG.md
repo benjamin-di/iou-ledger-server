@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.0] - 2026-12-26
+
+### Fixed
+
+- Large ledgers load balances without reading every entry into memory. Exports fetch entry details in batches to stay within SQLite query limits.
+- Update digests match currency conversions in one pass and summarize oversized backlogs so they can be delivered. After an interrupted delivery, the notifier retries the original request even if more entries arrive.
+
+### Upgrade
+
+- Action required: Install 2.2.1 first as the rollback target. Stop the previous `iou-ledger serve` process before starting the new version. The notifier runs inside that process. The ledger adds a private SQLite table for pending notifications on first use. Protect the database and its backups.
+- Rollback: Compatible with 2.2.1 only. Stop the 2.3.0 server before starting 2.2.1. Ledger reads and writes remain available while 2.2.1 pauses delivery if any pending rows remain. Return to 2.3.0 to drain retries and reconcile blocked deliveries following the [notification recovery guide](https://github.com/benjamin-di/iou-ledger-server/blob/main/docs/DESIGN.md#recovering-notification-delivery). Never switch to 2.2.0.
+
 ## [2.2.1] - 2026-12-26
 
 ### Fixed

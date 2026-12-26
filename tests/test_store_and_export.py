@@ -837,3 +837,98 @@ def test_refresh_stale_exports_only_rolls_over_on_month_boundary(tmp_path: Path)
     latest_path.unlink()
     assert store.refresh_stale_exports(now=later_dec) == ["quiet-group"]
     assert latest_path.is_file()
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["get_balances", "running_balances", "balances_with_running", "statement_with_running"],
+)
+def test_balance_reads_are_independent_of_sql_variable_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    store = _make_store(tmp_path)
+    store.create_group_with_members("demo-group", "Demo", ["alice", "bob"])
+    for day in range(1, 7):
+        store.add_entry(
+            "demo-group",
+            "alice",
+            date=f"2026-01-{day:02}",
+            currency="EUR",
+            amount_minor=100,
+            kind="expense",
+        )
+    read = getattr(store, method)
+    expected = read("demo-group", "alice")
+    connect = store._connect
+
+    def limited_connection() -> sqlite3.Connection:
+        conn = connect()
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", limited_connection)
+    assert read("demo-group", "alice") == expected
+
+
+def test_balances_preserve_exact_totals_order_and_membership(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    store.create_group_with_members(
+        "demo-group", "Demo", ["bob", "alice", "carol"], delegates={"dave": "alice"}
+    )
+    store.create_group_with_members("other", "Other", ["alice", "bob"])
+    large = 5_000_000_000_000_000_001
+    with store._connect() as conn:
+        # Equal timestamps break ties by insertion order, independent of entry ID.
+        conn.executemany(
+            """INSERT INTO entries(id, group_id, date, currency, minor_units, amount_minor,
+                                   kind, paid_by, deleted, created_by, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'expense', ?, ?, 'alice',
+                       '2026-01-01T12:00:00Z', '2026-01-01T12:00:00Z')""",
+            [
+                ("z", "demo-group", "2026-01-02", "EUR", 3, large, "alice", 0),
+                ("a", "demo-group", "2026-01-02", "EUR", 2, large, "alice", 0),
+                # A historical payer must not appear among current members.
+                ("first", "demo-group", "2026-01-01", "JPY", 0, 100, "former", 0),
+                ("deleted", "demo-group", "2026-01-03", "USD", 2, 100, "bob", 1),
+                ("outside", "other", "2026-01-01", "USD", 2, 100, "alice", 0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO entry_shares VALUES (?, ?, ?)",
+            [
+                ("z", "bob", large),
+                ("a", "bob", large),
+                ("first", "carol", 100),
+                ("deleted", "alice", 100),
+                ("outside", "bob", 100),
+            ],
+        )
+
+    totals = store.get_balances("demo-group", "dave")
+    assert totals == {
+        "group_id": "demo-group",
+        "person_id": "dave",
+        "acting_as": "alice",
+        "balances": {"EUR": large * 2, "JPY": 0},
+        "member_balances": {
+            "alice": {"EUR": large * 2, "JPY": 0},
+            "bob": {"EUR": -large * 2, "JPY": 0},
+            "carol": {"EUR": 0, "JPY": -100},
+        },
+        "minor_units": {"EUR": 2, "JPY": 0},
+    }
+    assert list(totals["minor_units"]) == list(totals["balances"]) == ["EUR", "JPY"]
+    assert list(store.running_balances("demo-group", "dave").items()) == [
+        ("first", 0),
+        ("z", large),
+        ("a", large * 2),
+    ]
+    assert store.running_balances("demo-group", "bob")["a"] == -large * 2
+    assert store.balances_with_running("demo-group", "dave") == (
+        totals,
+        store.running_balances("demo-group", "dave"),
+    )
+    for read in (store.get_balances, store.running_balances, store.balances_with_running):
+        with pytest.raises(LedgerError) as exc:
+            read("other", "dave")
+        assert exc.value.code == ErrorCode.FORBIDDEN

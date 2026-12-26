@@ -3,7 +3,7 @@
   "name": "io.github.benjamin-di/iou-ledger-server",
   "title": "IOU Ledger",
   "description": "Track shared expenses, invoices and balances across currencies in a self-hosted IOU ledger.",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "repository": {
     "url": "https://github.com/benjamin-di/iou-ledger-server",
     "source": "github"

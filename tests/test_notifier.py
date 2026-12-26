@@ -278,6 +278,42 @@ def test_fx_canonical_leg_order_across_all_actions_and_churn_collapse(tmp_path: 
     assert "Restored FX:" in server.published[-1]["body_html"]
 
 
+def test_fx_batch_keeps_pairs_separate_and_handles_a_partial_pair(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    store.add_member("demo-group", "carol", role="member", display_name="Carol")
+    server = _FakeBriefsServer([_sub("bob", "sub-bob")])
+    notifier = SplitNotifier(
+        _make_settings(tmp_path), store, transport=httpx.MockTransport(server.handler)
+    )
+    for amount, recipient in [(1000, "bob"), (2000, "bob"), (3000, "carol"), (4000, "bob")]:
+        store.convert_balance(
+            "demo-group",
+            "alice",
+            date="2026-11-28",
+            from_currency="USD",
+            from_amount_minor=amount,
+            to_currency="EUR",
+            to_amount_minor=amount - 100,
+            paid_by_from="alice",
+            counterparty=recipient,
+            description=f"Conversion {amount}",
+        )
+
+    # Only the second leg of the first pair is in this poll. It remains a settlement.
+    store.set_notification_watermark("bob", "demo-group", 1)
+    assert asyncio.run(notifier.run_once())["published"] == 1
+    (message,) = server.published
+    assert message["item_key"] == "split:demo-group:2-8"
+    assert message["n_new"] == 3
+    digest = message["rendered_md"]
+    first, second, last = [line for line in digest.splitlines() if line.startswith("- **")]
+    assert "Settlement paid by Bob (logged by Alice) (EUR 9.00" in first
+    assert "Conversion 3000" not in digest
+    assert "FX conversion by Alice (USD 20.00 -> EUR 19.00" in second
+    assert "FX conversion by Alice (USD 40.00 -> EUR 39.00" in last
+    assert store.get_notification_watermark("bob", "demo-group") == 8
+
+
 def test_crlf_subject_sanitization_xss_and_delete_undo_delete_final_state(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     server = _FakeBriefsServer([_sub("alice", "sub-alice")])
