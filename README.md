@@ -1,44 +1,115 @@
-# iou-ledger
+# IOU Ledger
 
-Shared multi-currency IOU and invoice ledger with a server-rendered web UI, FastMCP 4 server, append-only SQLite WAL audit log, and read-only `iou-export/1` accounting snapshots.
+**Self-hosted expense sharing for people and their AI assistants.**
 
-## Features
+Split bills, track loans and record repayments in the currencies you actually use.
+IOU Ledger is a self-hosted alternative to Splitwise with a web app
+and a built-in [Model Context Protocol (MCP) server](docs/SETUP.md#connect-an-mcp-client).
+Both read and write the same SQLite ledger.
 
-- **Exact integer minor units**: all amounts are stored and reconciled in integer minor units per ISO-4217 currency (`EUR`, `USD`, `GBP`, `CHF`, `HKD`, `JPY`, etc.) with zero floating-point money math.
-- **Append-only audit log**: every change appends an immutable event row in SQLite WAL mode. Corrections keep the old and new values, and each entry shows who changed what, when and why.
-- **Three ways to put things right**: correct a mistake in place, cancel a debt that was real from the day it ended, or delete an entry that should never have existed.
-- **Retry-safe writes**: the same money on the same date is refused as a possible duplicate until someone confirms it happened twice.
-- **Zero-free-text accounting export (`iou-export/1`)**: every mutation atomically writes reconciled JSON snapshots containing only amounts, currencies, dates, kinds, and deletion flags — never descriptions, notes, or filenames.
-- **Two isolated HTTP surfaces**:
-  - **MCP server** (default port `8000`): stateless streamable HTTP with `host_origin_protection=True`, constant-time bearer authentication, and group membership enforcement before tool logic runs. Supports gateway (`X-Fleet-Person`) and standalone (`/users/<user>/mcp`) modes.
-  - **Web UI** (default port `8080`): separate Starlette ASGI app using `signin-window[oidc]` `BrowserAuth`, CSRF-protected forms, a searchable statement with running balances, CSV download, questions on entries, settlements, loans, document links, and FX balance conversion. Pages use the shared `signin-window` page shell; when the optional `SIGNIN_WINDOW_SUITE` directory is set, signed-in visitors get a top-bar switcher listing the sibling applications their groups allow (navigation only).
+[![CI](https://github.com/benjamin-di/iou-ledger-server/actions/workflows/ci.yml/badge.svg)](https://github.com/benjamin-di/iou-ledger-server/actions/workflows/ci.yml)
+[![Release](https://github.com/benjamin-di/iou-ledger-server/actions/workflows/release.yml/badge.svg)](https://github.com/benjamin-di/iou-ledger-server/releases/latest)
+[`MIT license`](LICENSE)
 
-## Quick start
+**[Run the demo](#try-it-locally)** · [Self-host with Docker](docs/SETUP.md#docker-compose) · [Connect an assistant](docs/SETUP.md#connect-an-mcp-client) · [Set up web sign-in](docs/SETUP.md#web-sign-in)
 
-```bash
-uv sync
-uv run iou-ledger group-create demo-group --name "Demo Shared Expenses" --export-owner alice
-uv run iou-ledger member-add demo-group alice --role owner
-uv run iou-ledger member-add demo-group bob
-uv run iou-ledger health
+## One trip, two currencies
+
+Bob paid US$100 for train tickets. Alice covered a €120 dinner. They split both
+equally, then Bob paid Alice back €40. Here's what Alice sees.
+
+<img src="docs/weekend-trip.webp" width="610" alt="Alice’s statement shows Bob owes her EUR 20 and she owes Bob USD 50. Below are the repayment, dinner and train tickets with running balances.">
+
+Keep each currency separate until you agree on a conversion. In larger groups,
+everyone can see each member's net balance per currency.
+
+## Try it locally
+
+With Git and [uv](https://github.com/astral-sh/uv) on Linux or macOS, run the
+same trip through the MCP tools. The demo uses a temporary database, opens no
+ports and needs no AI account or sign-in provider.
+
+```sh
+git clone https://github.com/benjamin-di/iou-ledger-server.git
+cd iou-ledger-server
+uv run --locked python examples/demo.py
 ```
 
-### Running the servers
+The [demo](examples/demo.py) deliberately submits dinner twice. Look for these
+lines alongside the tool logs.
 
-```bash
-# Gateway mode (requires a 32+ char backend bearer token)
-export IOU_LEDGER_BACKEND_TOKENS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-uv run iou-ledger serve --mcp-port 8000 --web-port 8080
+```text
+Train tickets: applied
+Dinner: applied
+Dinner retry: possible_duplicate
+Repayment: applied
+Alice: EUR 20.00
+Alice: -USD 50.00
 ```
 
-### Web paths behind a reverse proxy
+A positive amount is owed to you. A negative amount is what you owe. Run it
+again for a fresh ledger.
+
+## What you can ask an assistant
+
+With the tickets already recorded, a conversation in an [MCP client](docs/SETUP.md#connect-an-mcp-client)
+might look like this.
+
+> **Alice** — I paid €120 for dinner yesterday. Split it equally with Bob.<br>
+> **Assistant** — Recorded. Bob owes you €60 for dinner.
+>
+> **Alice** — Did that save? Try it again.<br>
+> **Assistant** — I found a matching entry. I left the balance unchanged.
+>
+> **Alice** — Bob paid me back €40 today. Where do we stand?<br>
+> **Assistant** — Bob owes you €20 and you owe him US$50.
+
+The server flags matching retries and asks for confirmation above a configurable
+limit. It records payments you report and never moves money. You can also use
+the web app on its own.
+
+## When the numbers change
+
+- **Fix a typo** and see the old and new values, who changed them and why.
+- **Cancel a debt from a specific date** while preserving earlier balances.
+- **Restore a deleted entry** or flag a charge for discussion. Flags leave balances unchanged.
+- **Check the maths** with a searchable statement, running balances and CSV download.
+  Amounts use integer minor units, so splitting and settling stay exact.
+
+## Self-hosting
+
+| I want to… | Start here |
+| --- | --- |
+| Run a persistent ledger | [Docker Compose](docs/SETUP.md#docker-compose) or [Python 3.12+ and uv](docs/SETUP.md#from-source) |
+| Use a local MCP client | [Standalone HTTP with a per-user token](docs/SETUP.md#connect-an-mcp-client) on port 8000 |
+| Share the web app | [HTTPS and OpenID Connect](docs/SETUP.md#web-sign-in) on a reverse proxy in front of port 8080 |
+
+You control group membership. Members can correct each other's entries, and
+changes stay in the history. Choose an assistant you trust with the ledger
+data it receives. See [permissions](docs/PERMISSIONS.md) and [security](SECURITY.md).
+
+## Use the balances in your own accounts
+
+Mount the [JSON exports](docs/SETUP.md#accounting-exports) read-only in your
+accounting tool. Choose one member's view of a group (`iou-export/1`) or a
+personal snapshot across eligible groups (`iou-person/1`). The snapshots omit
+entry descriptions, notes and document links. Treat them as private financial
+records because they still contain identifiers, dates and amounts.
+
+## Reference
+
+<details>
+<summary>Web paths behind a reverse proxy</summary>
 
 If your proxy admits only listed paths, admit these, plus `/connections/login`, `/connections/callback`, `/connections/logout` and `/connections/backchannel-logout` for sign-in:
 
 - `GET`: `/`, `/health`, `/static/app.js`, `/connections/`, `/groups/new`, `/groups/{group_id}`, `/groups/{group_id}/convert`, `/groups/{group_id}/statement.csv`, `/groups/{group_id}/entries/new`, `/groups/{group_id}/entries/{entry_id}`, `/groups/{group_id}/entries/{entry_id}/edit`
 - `POST`: `/groups/new`, `/groups/{group_id}/members`, `/groups/{group_id}/delegates`, `/groups/{group_id}/entries`, `/groups/{group_id}/convert`, `/groups/{group_id}/entries/{entry_id}/edit`, `/groups/{group_id}/entries/{entry_id}/reverse`, `/groups/{group_id}/entries/{entry_id}/delete`, `/groups/{group_id}/entries/{entry_id}/undo`, `/groups/{group_id}/entries/{entry_id}/flag`, `/groups/{group_id}/entries/{entry_id}/resolve`
 
-## MCP tools
+</details>
+
+<details>
+<summary>All 14 MCP tools</summary>
 
 | Tool | Class | Description |
 |---|---|---|
@@ -57,11 +128,8 @@ If your proxy admits only listed paths, admit these, plus `/connections/login`, 
 | `iou_convert_balance` | R1 (write) | Convert a currency balance via an atomic 2-leg settlement pair with soft-cap review. |
 | `iou_create_group` | R1 (admin write) | Admin-only: create a shared group with 2+ members, optional delegates, and display names. |
 
-## Development
+</details>
 
-```bash
-make bootstrap
-make check
-```
+[Architecture](docs/DESIGN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-See [docs/DESIGN.md](docs/DESIGN.md) for architecture, prior-art evaluation, and recorded design deviations, and [docs/PERMISSIONS.md](docs/PERMISSIONS.md) for the tenancy and authority model.
+To run the development checks locally, use `make bootstrap` followed by `make check`.

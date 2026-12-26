@@ -1,6 +1,6 @@
 services:
   iou-ledger:
-    image: ghcr.io/benjamin-di/iou-ledger-server:latest
+    image: ghcr.io/benjamin-di/iou-ledger-server:2.1.1
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -18,11 +18,12 @@ services:
       IOU_LEDGER_WEB_HOST: 0.0.0.0
       # Standalone per-user MCP mode (/users/<person_id>/mcp):
       IOU_LEDGER_AUTH_MODE: standalone
-      # Optional: Web UI OIDC (PKCE) via signin-window[oidc]
-      # IOU_LEDGER_PUBLIC_URL: https://iou.example.com
-      # IOU_LEDGER_OIDC_ISSUER: https://id.example.com
-      # IOU_LEDGER_OIDC_CLIENT_ID: iou-ledger
-      # IOU_LEDGER_OIDC_REQUIRED_GROUP: iou-users
+      # Leave these empty for MCP only. See docs/SETUP.md for HTTPS and OIDC.
+      IOU_LEDGER_ALLOWED_HOSTS: "${IOU_LEDGER_ALLOWED_HOSTS:-127.0.0.1,localhost}"
+      IOU_LEDGER_PUBLIC_URL: "${IOU_LEDGER_PUBLIC_URL:-http://127.0.0.1:8080}"
+      IOU_LEDGER_OIDC_ISSUER: "${IOU_LEDGER_OIDC_ISSUER:-}"
+      IOU_LEDGER_OIDC_CLIENT_ID: "${IOU_LEDGER_OIDC_CLIENT_ID:-}"
+      IOU_LEDGER_OIDC_REQUIRED_GROUP: "${IOU_LEDGER_OIDC_REQUIRED_GROUP:-}"
 
 volumes:
   iou-data:

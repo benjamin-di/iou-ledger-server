@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.1] - 2026-12-26
+
+### Fixed
+
+- Replace the health-check-only quick start with a reproducible expense split, duplicate check and repayment using `uv run --locked python examples/demo.py`.
+- Document standalone MCP tokens, web sign-in and accounting exports. Pass the documented OIDC settings through the Docker Compose example.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 2.1.0. No changes to the server or stored data.
+
 ## [2.1.0] - 2026-12-23
 
 ### Added
