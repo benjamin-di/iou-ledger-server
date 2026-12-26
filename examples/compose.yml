@@ -1,6 +1,6 @@
 services:
   iou-ledger:
-    image: ghcr.io/benjamin-di/iou-ledger-server:2.2.0
+    image: ghcr.io/benjamin-di/iou-ledger-server:2.2.1
     restart: unless-stopped
     read_only: true
     user: "1000:1000"

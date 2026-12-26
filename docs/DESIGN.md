@@ -52,3 +52,7 @@ and token rotation in one place.
 - **Export (`export.py`)**: Every mutation atomically writes `<export_dir>/<group_id>/<person_id>.json` (and `<export_dir>/<group_id>/latest.json` when `export_owner_person_id` is configured) conforming strictly to `iou-export/1`. The Pydantic export schema sets `extra="forbid"` and contains zero free-text fields (`description`, `notes`, and document links are excluded by schema and verified by tests).
 - **MCP server (`mcp_server.py`, `results.py`)**: FastMCP 4 stateless streamable HTTP with `host_origin_protection=True`, closed error envelopes (`mask_error_details=True`), lean input schemas (no root `oneOf`/`anyOf`/`allOf`), 5 read tools and 9 write tools.
 - **Web UI (`web.py`, `templates.py`)**: Separate Starlette ASGI app on its own port using `signin-window[oidc]` `BrowserAuth`, and CSRF tokens on all POST forms. `web.py` authorizes and parses, `group_pages.py` and `templates.py` render, `web_assets.py` holds the CSS and script.
+
+## Downgrading the notifier
+
+The notifier runs inside `iou-ledger serve`. Stop the current server before changing versions. Do not run two versions against one database. When a newer version has left any pending or blocked delivery, 2.2.1 keeps ledger reads and writes available and pauses all notifications. Resume the newer version to recover those deliveries. Never remove pending rows or downgrade further to 2.2.0 on such a database.

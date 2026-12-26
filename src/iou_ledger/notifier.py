@@ -708,6 +708,8 @@ class SplitNotifier:
         slug = self._settings.briefs_slug
         subject, body_html, header = render_sample_email(self._settings.public_url)
         try:
+            if await asyncio.to_thread(self._store.has_pending_notifications):
+                return False
             async with self._client() as client:
                 resp = await client.put(
                     f"/internal/external/{slug}/sample",
@@ -874,6 +876,10 @@ class SplitNotifier:
             "errors": 0,
         }
         if not self._settings.notifications_enabled:
+            return stats
+        if await asyncio.to_thread(self._store.has_pending_notifications):
+            logger.warning("notifier.paused outstanding deliveries require a newer server")
+            stats["skipped"] = 1
             return stats
 
         now_utc = self._now_fn()

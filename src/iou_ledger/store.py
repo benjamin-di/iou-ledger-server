@@ -2336,6 +2336,18 @@ class LedgerStore:
             ).fetchone()
         return int(row["max_seq"]) if row is not None else 0
 
+    def has_pending_notifications(self) -> bool:
+        """Legacy writers must respect both retryable and blocked delivery ranges."""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_notifications'"
+            ).fetchone():
+                return False
+            return (
+                conn.execute("SELECT 1 FROM pending_notifications LIMIT 1").fetchone() is not None
+            )
+
     def get_notification_watermark(self, person_id: str, group_id: str) -> int | None:
         pid = validate_person_id(person_id)
         gid = validate_group_id(group_id)

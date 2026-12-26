@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.2.1] - 2026-12-26
+
+### Fixed
+
+- When switching back from a newer server with outstanding deliveries, the notifier pauses before sending updates or advancing delivery positions. Ledger reads and writes remain available.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 2.2.0 on the original database schema. If a newer version has created pending deliveries, stay on 2.2.1 or return to the newer version. Never run 2.2.0 against a ledger with pending deliveries.
+
 ## [2.2.0] - 2026-12-26
 
 ### Added
