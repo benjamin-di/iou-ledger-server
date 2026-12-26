@@ -696,6 +696,39 @@ async def test_new_group_form_keeps_what_was_typed(tmp_path: Path) -> None:
         assert kept in page.text
 
 
+async def test_group_and_csv_read_the_full_ledger_once_per_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, store = _setup(tmp_path)
+    store.add_delegate("duo", "carol", "bob")
+    _add(store, description="Deposit")
+    _add(store, currency="USD", description="Tickets")
+    _add(store, actor="bob", amount_minor=4_000, description="Snacks")
+    browser = _Browser(settings, store, "carol")
+    loads = []
+    original = store._all_entries_for_export
+
+    def load(group_id: str) -> list[EntryRecord]:
+        loads.append(group_id)
+        return original(group_id)
+
+    monkeypatch.setattr(store, "_all_entries_for_export", load)
+    # A filtered page still shows the delegate's running balance over all entries.
+    page = await browser.get("/groups/duo?q=Snacks")
+    assert page.status_code == 200
+    assert "Balance -EUR 30.00" in page.text
+    assert loads == ["duo"]
+
+    response = await browser.get("/groups/duo/statement.csv")
+    rows = list(csv.DictReader(io.StringIO(response.text.removeprefix("\ufeff"))))
+    assert [(row["Currency"], row["Balance"]) for row in rows] == [
+        ("EUR", "-50.00"),
+        ("USD", "-50.00"),
+        ("EUR", "-30.00"),
+    ]
+    assert loads == ["duo", "duo"]
+
+
 async def test_csv_statement_reconciles_and_neutralises_formulas(tmp_path: Path) -> None:
     settings, store = _setup(tmp_path)
     _add(store, description="=HYPERLINK(1)")

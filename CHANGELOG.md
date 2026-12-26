@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.1.2] - 2026-12-26
+
+### Fixed
+
+- Group pages and CSV statements now calculate running balances from the entries already loaded for the request. This avoids a second full read and keeps each CSV balance consistent with its statement rows.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with 2.1.1. The stored ledger and export formats are unchanged.
+
 ## [2.1.1] - 2026-12-26
 
 ### Fixed

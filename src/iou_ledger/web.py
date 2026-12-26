@@ -493,13 +493,14 @@ def create_web_app(
             _, recorded = store.search_entries(
                 group.id, viewer.person_id, include_deleted=True, limit=1
             )
+            balances, running = store.balances_with_running(group.id, viewer.person_id)
             return (
-                store.get_balances(group.id, viewer.person_id),
+                balances,
                 entries,
                 total,
                 number,
                 recorded,
-                store.running_balances(group.id, viewer.person_id),
+                running,
                 questions,
                 store.list_delegates(group.id) if viewer.is_admin else [],
                 store.list_people() if viewer.is_admin else [],
@@ -543,10 +544,7 @@ def create_web_app(
         viewer, _ = await _viewer(request)
         group, viewer = await _in_group(request, viewer)
         entries, running = await asyncio.to_thread(
-            lambda: (
-                store.statement(group.id, viewer.person_id),
-                store.running_balances(group.id, viewer.person_id),
-            )
+            store.statement_with_running, group.id, viewer.person_id
         )
         _, viewer = await _in_group(request, viewer, *(e.created_by for e in entries))
         out = io.StringIO()

@@ -2231,9 +2231,13 @@ class LedgerStore:
     def running_balances(self, group_id: str, actor_person_id: str) -> dict[str, int]:
         """Return the caller's balance in each entry's currency right after that entry."""
         group, acting_party = self.require_access(group_id, actor_person_id)
+        return self._running_balances(self._all_entries_for_export(group.id), acting_party)
+
+    @staticmethod
+    def _running_balances(entries: list[EntryRecord], acting_party: str) -> dict[str, int]:
         totals: dict[str, int] = {}
         after: dict[str, int] = {}
-        for entry in self._all_entries_for_export(group.id):
+        for entry in entries:
             if not entry.deleted:
                 totals[entry.currency] = totals.get(entry.currency, 0) + entry.delta_for(
                     acting_party
@@ -2241,7 +2245,29 @@ class LedgerStore:
                 after[entry.id] = totals[entry.currency]
         return after
 
+    def statement_with_running(
+        self, group_id: str, actor_person_id: str
+    ) -> tuple[list[EntryRecord], dict[str, int]]:
+        """Pair each statement row with its balance from the same ordered entries."""
+        entries = self.statement(group_id, actor_person_id)
+        _, acting_party = self.require_access(group_id, actor_person_id)
+        return entries, self._running_balances(entries, acting_party)
+
+    def balances_with_running(
+        self, group_id: str, actor_person_id: str
+    ) -> tuple[dict[str, Any], dict[str, int]]:
+        """Compute group totals and running balances from one full ledger read."""
+        balances, entries = self._balances_and_entries(group_id, actor_person_id)
+        _, acting_party = self.require_access(group_id, actor_person_id)
+        return balances, self._running_balances(entries, acting_party)
+
     def get_balances(self, group_id: str, actor_person_id: str) -> dict[str, Any]:
+        balances, _ = self._balances_and_entries(group_id, actor_person_id)
+        return balances
+
+    def _balances_and_entries(
+        self, group_id: str, actor_person_id: str
+    ) -> tuple[dict[str, Any], list[EntryRecord]]:
         group, acting_party = self.require_access(group_id, actor_person_id)
         entries = self._all_entries_for_export(group.id)
         per_member: dict[str, dict[str, int]] = {m: {} for m in group.members}
@@ -2264,7 +2290,7 @@ class LedgerStore:
             "balances": per_member.get(acting_party, {}),
             "member_balances": per_member,
             "minor_units": dict(sorted(currencies.items())),
-        }
+        }, entries
 
     def list_events(
         self,
