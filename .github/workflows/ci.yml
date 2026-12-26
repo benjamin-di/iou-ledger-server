@@ -20,6 +20,20 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
       - run: uv python install '${{ matrix.python }}'
       - run: make check
+      - name: Check the static walkthrough build
+        if: matrix.python == '3.13'
+        run: uv run --locked python scripts/build_site.py _site
+      - name: Verify the official MCP Registry publisher and validate server.json
+        if: matrix.python == '3.13'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/mcp-publisher.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz
+          echo "f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694  $archive" | sha256sum --check
+          tar xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" validate

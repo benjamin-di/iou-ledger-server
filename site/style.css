@@ -1,0 +1,88 @@
+:root {
+  --ink: #12264a;
+  --blue: #1e52c8;
+  --muted: #4e607b;
+  --line: #d5deeb;
+  font: 17px/1.55 system-ui, sans-serif;
+  color: var(--ink);
+  background: #f5f8fc;
+}
+* { box-sizing: border-box; }
+body { max-width: 1150px; margin: auto; padding: 0 4%; }
+header, footer, nav, .brand, .row, li, .screens { display: flex; align-items: center; }
+header, footer, .row, li { justify-content: space-between; }
+header { padding: 22px 0; }
+.brand { gap: 10px; font-size: 1.25rem; letter-spacing: -.05em; }
+svg { width: 36px; }
+nav { gap: 1.5rem; flex-wrap: wrap; }
+a, button { font: inherit; font-weight: 650; color: inherit; text-decoration: none; }
+a:hover, #reset:hover { text-decoration: underline; }
+:focus-visible { outline: 3px solid #c54804; outline-offset: 4px; }
+section, footer { padding: clamp(40px, 6vw, 82px) 0; border-top: 1px solid var(--line); }
+.hero, .pair { display: grid; grid-template-columns: 1fr 1.13fr; align-items: center; gap: 6%; }
+.hero { padding-top: 44px; }
+h1, h2, p, ul { margin: 0; }
+h1, h2 { line-height: 1.07; letter-spacing: -.055em; text-wrap: balance; }
+h1 { font-size: clamp(2.6rem, 5.1vw, 3.65rem); }
+h2 { font-size: clamp(1.9rem, 4vw, 2.7rem); max-width: 24ch; }
+p { color: var(--muted); max-width: 65ch; }
+h1 + p, h2 + p:not(.fine), #setup p + p { margin: 1.25rem 0; font-size: 1.1rem; }
+.intro > p:not(.label) { max-width: 35ch; font-size: 1.2rem; }
+.link, .label, #reset { color: var(--blue); }
+.label { font-size: .75rem; text-transform: uppercase; font-weight: 740; letter-spacing: .1em; margin-bottom: 14px; }
+article, .chat {
+  background: white; padding: clamp(18px, 2.6vw, 32px); border: 1px solid var(--line);
+  border-radius: 24px; box-shadow: 0 14px 42px #183b7410, 0 3px 6px #183b7407;
+}
+article h2 { font-size: 1.6rem; }
+button { border: none; cursor: pointer; background: none; padding: 0; }
+#reset { font-size: .9rem; min-height: 44px; }
+.fine, small, .caption, footer { color: var(--muted); font-size: .88rem; }
+.totals { margin: 18px 0 12px; display: grid; grid-template-columns: 1fr 1fr; color: white;
+  background: linear-gradient(110deg, #193e89, #102141); border-radius: 14px; padding: 18px 0; }
+.totals div { padding-left: 20px; font-size: .9rem; }
+.totals div + div { border-left: 1px solid #ffffff50; }
+strong { display: block; font-size: 1.9rem; line-height: 1.25; letter-spacing: -.03em; }
+ul { padding: 0; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+li { padding: 5px 0; font-weight: 620; font-variant-numeric: tabular-nums; }
+small { font-weight: 450; margin-left: 6px; }
+.deleted { color: var(--muted); text-decoration: line-through; }
+.deleted small { display: inline-block; }
+[role="status"] { margin: 15px 0; min-height: 5.3rem; }
+#step { letter-spacing: .06em; }
+#message { color: var(--ink); margin-top: 4px; }
+#next, .button { color: white; background: var(--blue); padding: 13px 20px; border-radius: 12px; }
+#next { width: 100%; }
+#next:hover, .button:hover { background: #143c98; }
+.caption { text-align: center; margin: 12px auto 0; font-size: .8rem; }
+.screens { justify-content: center; gap: 4%; margin-top: 40px; }
+img { height: auto; width: 66%; border-radius: 16px; box-shadow: 0 10px 30px #183b741a; }
+img + img { width: 28.3%; }
+.chat p { padding: 18px; background: #eef4ff; color: var(--ink); border-radius: 14px; margin-left: 10%; }
+.chat p + p { margin: 18px 10% 0 0; background: #f3f5f8; }
+b { display: block; margin-bottom: .25rem; }
+footer { padding: 26px 0; flex-wrap: wrap; gap: .5rem; }
+[hidden] { display: none; }
+@media (max-width: 850px) {
+  body { max-width: 610px; }
+  .hero, .pair { grid-template-columns: 1fr; gap: 24px; }
+  .hero { padding-top: 26px; }
+  h1 br { display: none; }
+  .intro .link { display: none; }
+  .intro > p:not(.label) { margin: 12px 0 0; font-size: 1rem; max-width: 50ch; }
+}
+@media (max-width: 540px) {
+  :root { font-size: 15px; }
+  header { padding: 14px 0; }
+  svg { width: 29px; }
+  nav { gap: 14px; }
+  h1 { font-size: 2.2rem; }
+  .label { margin-bottom: 6px; }
+  .totals { margin-top: 12px; padding: 14px 0; }
+  .totals div { padding-left: 12px; }
+  li { padding: 4px 0; }
+  .screens { flex-direction: column; gap: 20px; }
+  img { width: 100%; }
+  img + img { width: 75%; }
+  .caption { font-size: .76rem; }
+}

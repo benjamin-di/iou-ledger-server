@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.2.0] - 2026-12-26
+
+### Added
+
+- Try a weekend trip in the [interactive demo](https://benjamin-di.github.io/iou-ledger-server/). Record a repayment, catch a duplicate and undo a deletion using sample data.
+- Connect a local assistant using the Codex CLI and MCPorter examples in the [setup guide](https://github.com/benjamin-di/iou-ledger-server/blob/main/docs/SETUP.md#connect-an-mcp-client).
+- Publish a manual-install listing to the official MCP Registry with each release.
+
+### Fixed
+
+- `serve-mcp --stdio` now authenticates through a running standalone MCP server on loopback. Supply the member ID and per-person token via `IOU_LEDGER_STDIO_PERSON` and `IOU_LEDGER_STDIO_TOKEN`. The bridge does not open the database.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: Compatible with 2.1.2. Keep the same database and server configuration. Use standalone HTTP directly for clients that need authenticated operations on 2.1.2.
+
 ## [2.1.2] - 2026-12-26
 
 ### Fixed

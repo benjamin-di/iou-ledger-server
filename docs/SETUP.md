@@ -47,9 +47,10 @@ integrity. Choose which server to start below.
 
 ## Connect an MCP client
 
-Use a client on the same machine that supports **Streamable HTTP** with a
-bearer token. Each person needs a separate token. Generate a random token of at
-least 32 characters in your password manager and save it there. In Bash, paste
+Choose [Codex CLI](#codex-cli-over-http), [MCPorter](#mcporter-over-http-or-stdio)
+or another local client. Both HTTP and stdio use the standalone HTTP server.
+Each person needs a separate bearer token. Generate at least 32 random
+printable ASCII characters without spaces in a password manager. In Bash, paste
 it at the hidden prompt for **one** of the following commands.
 
 **Docker Compose** already runs in standalone mode.
@@ -88,6 +89,72 @@ To rotate a token, repeat `token-set` and update the client. Never paste it into
 a chat. A cloud-hosted client cannot reach your loopback address. For a trusted
 gateway, see [authentication and permissions](PERMISSIONS.md). Gateway mode
 requires both a backend credential and a gateway-asserted identity.
+
+### Codex CLI over HTTP
+
+Set the token in the shell that launches Codex. This command stores the
+environment variable name in your Codex configuration. Use only on a trusted
+machine with a server you control listening on the configured port.
+
+```bash
+read -rs -p "Alice's token: " IOU_LEDGER_TOKEN
+export IOU_LEDGER_TOKEN
+codex mcp add iou --url http://127.0.0.1:8000/users/alice/mcp --bearer-token-env-var IOU_LEDGER_TOKEN
+codex mcp get iou
+```
+
+Launch Codex from that shell. Check that `iou` offers 14 tools, then try
+the group question above. Discovery was checked with Codex CLI 0.179.0.
+Run `unset IOU_LEDGER_TOKEN` when finished and repeat the hidden prompt
+when starting a new session.
+
+### MCPorter over HTTP or stdio
+
+With MCPorter 0.20.1 installed, set `IOU_LEDGER_TOKEN` as above. Save this
+as `iou.json` outside your repository. Keep the placeholder literal so
+MCPorter reads the token from the environment.
+
+```json
+{
+  "imports": [],
+  "mcpServers": {
+    "iou": {
+      "baseUrl": "http://127.0.0.1:8000/users/alice/mcp",
+      "headers": {"Authorization": "Bearer ${IOU_LEDGER_TOKEN}"}
+    }
+  }
+}
+```
+
+Run this from the directory containing the file. A new group has no balances yet.
+
+```bash
+mcporter --config ./iou.json call iou.iou_get_balances group_id=demo-group --output json --no-oauth
+```
+
+For a **stdio** client, keep the standalone HTTP server running. Install the
+[Python project](#from-source) on the client machine with `uv sync --locked`
+even if the server runs in Docker. Replace the `iou` object above with
+the following object, using the absolute path to your executable.
+
+```json
+{
+  "command": "/path/to/iou-ledger-server/.venv/bin/iou-ledger",
+  "args": ["serve-mcp", "--stdio"],
+  "env": {
+    "IOU_LEDGER_STDIO_PERSON": "alice",
+    "IOU_LEDGER_STDIO_TOKEN": "${IOU_LEDGER_TOKEN}"
+  }
+}
+```
+
+Repeat the same MCPorter call. Both transports should return the same balances.
+The [stdio bridge](PERMISSIONS.md#local-stdio-clients) sends the token only to
+the local service. If using a different port, update the HTTP URL and append
+`"--port", "48117"` to `args`, substituting your server's port. Use a random
+token of at least 32 printable ASCII characters without spaces. Other clients
+may handle environment variables differently. Use their secret storage and
+keep the raw token out of configuration files.
 
 ## Web sign-in
 

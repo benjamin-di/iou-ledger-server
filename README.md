@@ -1,22 +1,26 @@
 # IOU Ledger
 
-**Self-hosted expense sharing for people and their AI assistants.**
+**Split bills, track loans and see who owes what in each currency.**
 
-Split bills, track loans and record repayments in the currencies you actually use.
 IOU Ledger is a self-hosted alternative to Splitwise with a web app
 and a built-in [Model Context Protocol (MCP) server](docs/SETUP.md#connect-an-mcp-client).
-Both read and write the same SQLite ledger.
+You and your assistant use the same SQLite ledger. Record a repayment in
+chat and see it in the web app, with a history of every correction.
+
+**[Try the interactive demo →](https://benjamin-di.github.io/iou-ledger-server/)** · [Self-host with Docker](docs/SETUP.md#docker-compose) · [Connect an assistant](docs/SETUP.md#connect-an-mcp-client)
+
+No install or sign-in for the demo. Record the last €20, try it twice, then
+delete and restore the payment. The example uses sample data and moves no money.
 
 [![CI](https://github.com/benjamin-di/iou-ledger-server/actions/workflows/ci.yml/badge.svg)](https://github.com/benjamin-di/iou-ledger-server/actions/workflows/ci.yml)
 [![Release](https://github.com/benjamin-di/iou-ledger-server/actions/workflows/release.yml/badge.svg)](https://github.com/benjamin-di/iou-ledger-server/releases/latest)
 [`MIT license`](LICENSE)
 
-**[Run the demo](#try-it-locally)** · [Self-host with Docker](docs/SETUP.md#docker-compose) · [Connect an assistant](docs/SETUP.md#connect-an-mcp-client) · [Set up web sign-in](docs/SETUP.md#web-sign-in)
-
 ## One trip, two currencies
 
 Bob paid US$100 for train tickets. Alice covered a €120 dinner. They split both
-equally, then Bob paid Alice back €40. Here's what Alice sees.
+equally, then Bob paid Alice back €40. Here’s what Alice sees in the web app.
+[See the phone view](docs/weekend-mobile.webp) or [run the same trip locally](#try-it-locally).
 
 <img src="docs/weekend-trip.webp" width="610" alt="Alice’s statement shows Bob owes her EUR 20 and she owes Bob USD 50. Below are the repayment, dinner and train tickets with running balances.">
 
@@ -81,7 +85,7 @@ the web app on its own.
 | I want to… | Start here |
 | --- | --- |
 | Run a persistent ledger | [Docker Compose](docs/SETUP.md#docker-compose) or [Python 3.12+ and uv](docs/SETUP.md#from-source) |
-| Use a local MCP client | [Standalone HTTP with a per-user token](docs/SETUP.md#connect-an-mcp-client) on port 8000 |
+| Use a local MCP client | [Codex CLI over HTTP](docs/SETUP.md#codex-cli-over-http) or [MCPorter over HTTP or stdio](docs/SETUP.md#mcporter-over-http-or-stdio) |
 | Share the web app | [HTTPS and OpenID Connect](docs/SETUP.md#web-sign-in) on a reverse proxy in front of port 8080 |
 
 You control group membership. Members can correct each other's entries, and

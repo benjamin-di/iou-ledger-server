@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "2.1.2",
+  "version": "2.2.0",
   "state": {
     "change": "none",
     "from": "iou-ledger sqlite 2.0 with loan, evidence_url and reverses_entry_id",

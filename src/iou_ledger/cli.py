@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import uvicorn
 
 from . import __version__
-from .mcp_server import create_mcp, create_mcp_http_app
+from .mcp_server import create_mcp_http_app
 from .notifier import SplitNotifier
 from .results import LedgerError
 from .settings import Settings
@@ -109,9 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--web-port", type=int, default=None)
 
     p_mcp = sub.add_parser("serve-mcp", help="Run only the MCP server.")
-    p_mcp.add_argument("--host", default=None)
+    mode = p_mcp.add_mutually_exclusive_group()
+    mode.add_argument("--host", default=None)
     p_mcp.add_argument("--port", type=int, default=None)
-    p_mcp.add_argument("--stdio", action="store_true", help="Run MCP over stdio instead of HTTP.")
+    mode.add_argument(
+        "--stdio", action="store_true", help="Bridge stdio to the local standalone MCP server."
+    )
 
     p_web = sub.add_parser("serve-web", help="Run only the Web UI server.")
     p_web.add_argument("--host", default=None)
@@ -160,6 +163,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "serve-mcp" and args.stdio:
+        from .stdio import create_stdio_proxy
+
+        try:
+            proxy = create_stdio_proxy(args.port)
+        except ValueError as exc:
+            parser.error(str(exc))
+        proxy.run(transport="stdio", show_banner=False)
+        return 0
+
     settings = Settings.from_env()
     store = _open_store(settings)
 
@@ -228,9 +241,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "serve-mcp":
-            if args.stdio:
-                create_mcp(settings, store).run(transport="stdio")
-                return 0
             app = create_mcp_http_app(settings, store)
             uvicorn.run(
                 app,

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>IOU Ledger · Split expenses in multiple currencies</title>
+  <meta name="description" content="Try a weekend trip in IOU Ledger, a self-hosted expense tracker with a web app, an MCP server and separate balances for every currency.">
+  <meta property="og:title" content="IOU Ledger · One trip, two currencies">
+  <meta property="og:description" content="Split a dinner and train tickets. Try recording a payment twice, then undo a mistake. No sign-in needed.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://benjamin-di.github.io/iou-ledger-server/">
+  <meta property="og:image" content="https://benjamin-di.github.io/iou-ledger-server/share.png">
+  <meta property="og:image:alt" content="IOU Ledger. Bob owes Alice €20 and Alice owes Bob US$50.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./tour.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="./"><svg aria-hidden="true" viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#193776"/><path d="M8 15h23l-6-6M32 25H9l6 6" fill="none" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/></svg>IOU Ledger</a>
+  <nav><a href="https://github.com/benjamin-di/iou-ledger-server">GitHub</a><a href="#setup">Self-host ↓</a></nav>
+</header>
+<main>
+  <section class="hero">
+    <div class="intro">
+      <p class="label">Shared expenses · Open source</p>
+      <h1>One trip, <br>two currencies.</h1>
+      <p>Split bills with friends. Keep a balance in each currency. Use the web app or ask your assistant, all on a ledger you host.</p>
+      <a class="link" href="#app">See the web app ↓</a>
+    </div>
+    <article aria-label="Interactive demo">
+      <div class="row"><h2>Weekend trip</h2><button id="reset" type="button" hidden>↺ Reset</button></div>
+      <p class="fine">You’re Alice. You and Bob split everything equally.</p>
+      <div class="totals">
+        <div><span id="euro-label">Bob owes you</span><strong id="eur">€20</strong></div>
+        <div><span>You owe Bob</span><strong id="usd">US$50</strong></div>
+      </div>
+      <ul>
+        <li><span>Train tickets <small>Bob paid</small></span>US$100</li>
+        <li><span>Dinner <small>You paid</small></span>€120</li>
+        <li><span>Repayment <small>Bob paid you</small></span>€40</li>
+        <li id="payment" hidden><span>Final payment <small id="action"></small></span>€20</li>
+      </ul>
+      <div role="status" aria-atomic="true">
+        <span id="step" class="label">Sample balances</span>
+        <p id="message">Bob still owes you €20 for dinner. You owe him US$50 for the train.</p>
+      </div>
+      <button id="next" type="button" hidden>Record €20</button>
+      <noscript>Enable JavaScript to try recording the last payment.</noscript>
+      <p class="caption">Guided demo · Sample data · No money moves</p>
+    </article>
+  </section>
+  <section id="app">
+    <p class="label">Inside the web app</p>
+    <h2>Check every entry from your phone or laptop.</h2>
+    <p>Follow the running balance, flag a charge or download a CSV. Corrections keep the original details and who changed them.</p>
+    <div class="screens">
+      <img width="1524" height="1412" src="./weekend-trip.webp" alt="Desktop statement showing how Alice’s share of dinner and Bob’s repayment leave €20 outstanding.">
+      <img width="780" height="1688" src="./weekend-mobile.webp" alt="The same trip on a phone, with separate Settle and Convert controls for euros and dollars.">
+    </div>
+  </section>
+  <section class="pair">
+    <div>
+      <p class="label">Assistant example</p>
+      <h2>Ask about the same trip.</h2>
+      <p>Connect a local Model Context Protocol (MCP) client. Your assistant sees the groups you belong to and can record expenses on your behalf.</p>
+      <a class="link" href="https://github.com/benjamin-di/iou-ledger-server/blob/main/docs/SETUP.md#connect-an-mcp-client">Connect an assistant →</a>
+    </div>
+    <div class="chat">
+      <p><b>Alice</b>Bob just sent me €40 for the weekend trip. Record that. Are we even?</p>
+      <p><b>Assistant</b>I recorded €40 from Bob. He still owes you €20 for dinner, and you owe him US$50 for the tickets.</p>
+    </div>
+  </section>
+  <section id="setup">
+    <p class="label">Getting started</p>
+    <h2>Is IOU Ledger a good fit?</h2>
+    <p>For a hosted app you can use right away, consider Splitwise. Choose IOU Ledger if you want your own SQLite database, separate currency balances and a built-in MCP server. A spreadsheet also works for simple splits.</p>
+    <p>Use Docker Compose or Python 3.12+ with uv. Local MCP clients use per-person tokens. Sharing the web app requires HTTPS and OpenID Connect.</p>
+    <nav><a class="button" href="https://github.com/benjamin-di/iou-ledger-server/blob/main/docs/SETUP.md#docker-compose">Install with Docker →</a>
+    <a class="link" href="https://github.com/benjamin-di/iou-ledger-server/blob/main/docs/SETUP.md#from-source">Run from source →</a></nav>
+  </section>
+</main>
+<footer>IOU Ledger · MIT license <a href="https://github.com/benjamin-di/iou-ledger-server/blob/main/scripts/build_site.py">How the demo works ↗</a></footer>
+</body>
+</html>

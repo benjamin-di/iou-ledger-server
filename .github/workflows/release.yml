@@ -20,7 +20,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           done=false
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then done=true; fi
+          if release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft); then
+            jq -e --arg tag "$TAG" '.tagName == $tag and .isDraft == false' <<< "$release"
+            done=true
+          fi
           echo "done=$done" >> "$GITHUB_OUTPUT"
   ci:
     needs: released
@@ -122,3 +125,40 @@ jobs:
           test -n "$object" || { echo "::error::$TAG is not an annotated tag carrying release notes"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" --jq .message > "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+  registry:
+    needs: [released, github-release]
+    # A full rerun skips the image and release jobs once the release is public.
+    if: >-
+      !cancelled() && needs.released.result == 'success' &&
+      (needs.github-release.result == 'success' ||
+       (needs.github-release.result == 'skipped' && needs.released.outputs.done == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Check the release tag and documentation-only listing
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          jq -e --arg version "$version" --arg repo "$GITHUB_REPOSITORY" '
+            .version == $version and .name == ("io.github." + $repo) and
+            (has("packages") or has("remotes") | not)
+          ' server.json
+      - name: Verify the official MCP Registry publisher and validate server.json
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/mcp-publisher.tar.gz"
+          curl -fsSL -o "$archive" https://github.com/modelcontextprotocol/registry/releases/download/v1.8.42/mcp-publisher_linux_amd64.tar.gz
+          echo "f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694  $archive" | sha256sum --check
+          tar xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" validate
+      - name: Publish to the MCP Registry
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish --skip-existing

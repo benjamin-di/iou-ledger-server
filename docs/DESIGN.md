@@ -14,6 +14,19 @@ Evaluated 2026-11-27 before building `iou-ledger`:
 
 **Outcome**: Build `iou-ledger` as a small, self-contained, MIT-licensed Python 3.12+ service with exact integer minor units, SQLite WAL append-only audit log, FastMCP 4 server, separate OIDC web UI, and atomic `iou-export/1` snapshots.
 
+### Stdio transport
+
+The MCP Registry lists general-purpose proxies. PyPI's `mcp-proxy` and npm's
+`mcp-remote` also bridge local clients to HTTP servers. The existing
+[FastMCP dependency](https://github.com/PrefectHQ/fastmcp) provides the same
+transport via `create_proxy` and `StreamableHttpTransport`, with a client
+factory where we can enforce the loopback and redirect policy.
+
+`serve-mcp --stdio` forwards the running standalone server's instructions,
+tool schemas and annotations. Only the HTTP server opens the ledger and
+authenticates each request. This keeps authorization, duplicate detection
+and token rotation in one place.
+
 ## Recorded deviations from `mcp-server-design.md`
 
 1. **§4 Multi-user tenancy (group-scoped tenancy with `X-Fleet-Person` membership enforcement before tool code)**

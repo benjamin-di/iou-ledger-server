@@ -15,6 +15,27 @@ These surfaces never substitute for each other:
 - A Web UI session cookie is never accepted by the MCP server.
 - `X-Fleet-Person` without a valid backend bearer token is always rejected with HTTP 401.
 
+### Local stdio clients
+
+Start the standalone HTTP server first on a trusted local port. Launch
+`iou-ledger serve-mcp --stdio` with `IOU_LEDGER_STDIO_PERSON` set to the
+person ID and `IOU_LEDGER_STDIO_TOKEN` supplied through the client's secret
+environment. Use the raw per-person token (at least 32 printable ASCII
+characters without spaces). Keep it out of command arguments and URLs.
+The client needs no `IOU_LEDGER_AUTH_MODE`, gateway credentials or database access.
+
+The bridge connects only to `http://127.0.0.1:<port>/users/<person_id>/mcp`.
+`--port` overrides `IOU_LEDGER_MCP_PORT`, which defaults to `8000`. The
+bridge rejects `--host` and redirects, ignores environment proxies and
+`IOU_LEDGER_MCP_HOST`, and sends no gateway identity or admin headers.
+Only launch it for a server you control. Any client with access to its
+stdio pipes can act as that person.
+
+The server checks the token on every request and applies its own membership
+and admin rules. Rotating the token with `token-set` invalidates the old
+credential even for a running bridge. Update the client's secret and restart
+the bridge to use the new token.
+
 ## Group Authorization
 
 1. Every MCP tool resolves `person_id` from the authenticated request context (failing closed if absent).
